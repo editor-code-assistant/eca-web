@@ -10,7 +10,7 @@
  */
 
 import type { EcaRemoteApi } from './api';
-import type { UserPromptData } from './types';
+import type { AudioTranscribeData, AudioTranscribeReply, UserPromptData } from './types';
 
 /** Callback to send a message to the webview via window.postMessage. */
 export type Dispatch = (type: string, data: unknown) => void;
@@ -29,7 +29,19 @@ export interface OutboundContext {
   loadChatMessages: (chatId: string) => Promise<boolean | 'not_found' | 'error'>;
   /** Tells the user an action failed (the shell shows it). */
   reportError: (message: string) => void;
+  /**
+   * Whether the connected server offers voice dictation
+   * (`POST /api/v1/transcribe`): older servers don't.
+   */
+  isDictationSupported: () => boolean;
 }
+
+/**
+ * What the bridge tells the webview it can do on each `webview/ready`: the
+ * webview records the microphone itself in browsers, so it shows the mic
+ * once told so (and only for chats whose model's provider transcribes).
+ */
+export const WEBVIEW_DICTATION_CAPABILITIES = { dictation: { recorder: 'webview' } } as const;
 
 /**
  * Handle a single outbound message from the webview.
@@ -49,7 +61,17 @@ export async function handleOutbound(
     switch (type) {
       // --- Lifecycle ---
       case 'webview/ready':
+        // On every ready (the webview may remount and lose it), and only for
+        // servers that can transcribe, so older ones never show a dead mic.
+        if (ctx.isDictationSupported()) {
+          dispatch('editor/capabilities', WEBVIEW_DICTATION_CAPABILITIES);
+        }
         await ctx.dispatchInitialState();
+        break;
+
+      // --- Voice dictation ---
+      case 'audio/transcribe':
+        await handleTranscribe(data as AudioTranscribeData, ctx);
         break;
 
       // --- Chat operations ---
@@ -370,6 +392,50 @@ async function handleUserPrompt(data: UserPromptData, ctx: OutboundContext): Pro
     trust: data.trust,
     contexts: data.contexts,
   });
+}
+
+/**
+ * Transcribe the webview's recording and always answer it with an
+ * `audio/transcribe` message carrying its requestId — the text, or an error
+ * whose message the webview shows — so it never waits for nothing.
+ */
+async function handleTranscribe(data: AudioTranscribeData, ctx: OutboundContext): Promise<void> {
+  const { requestId, chatId, model, audio, mimeType, language } = data;
+  let reply: AudioTranscribeReply;
+  try {
+    const result = await ctx.api.transcribe({ audio, mimeType, chatId, model, language });
+    reply = {
+      requestId,
+      text: result.text,
+      provider: result.provider,
+      ...(result.model ? { model: result.model } : {}),
+    };
+  } catch (err) {
+    console.error('[outbound] Transcription failed:', err);
+    reply = { requestId, error: transcribeError(err) };
+  }
+  ctx.dispatch('audio/transcribe', reply);
+}
+
+/** The error to show for a failed transcription request. */
+function transcribeError(err: unknown): { code: string; message: string } {
+  const e = err as { status?: unknown; code?: unknown; message?: unknown; name?: unknown } | null;
+  if (e?.name === 'AbortError') {
+    return { code: 'timeout', message: 'The transcription took too long. Try a shorter recording.' };
+  }
+  if (typeof e?.status !== 'number') {
+    return { code: 'network_error', message: 'Could not reach ECA to transcribe the recording.' };
+  }
+  if (e.code === 'method_not_found') {
+    return {
+      code: 'method_not_found',
+      message: "This ECA doesn't offer voice dictation: its eca/transcription module is disabled.",
+    };
+  }
+  return {
+    code: typeof e.code === 'string' ? e.code : 'transcription_failed',
+    message: typeof e.message === 'string' && e.message ? e.message : `Transcription failed (status ${e.status}).`,
+  };
 }
 
 /**

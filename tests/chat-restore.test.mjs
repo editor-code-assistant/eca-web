@@ -506,3 +506,60 @@ test('an action the server answers with an error tells the user why', async () =
     'chat/delete failed: Chat chat-9 does not exist',
   ], 'no answer from the server (network) is the reconnection banner\'s job');
 });
+
+function dictationBridge(sessionPayload) {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.chats = async () => [];
+  bridge.handleSessionConnected(event('session:connected', { chats: [], ...sessionPayload }));
+  return bridge;
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const ofType = (type) => messages.filter((m) => m.type === type).map((m) => m.data);
+
+test('a server offering transcription gets the mic on every webview/ready, and its providers in the config', async () => {
+  const bridge = dictationBridge({ transcription: { providers: ['openai'] } });
+  bridge.routeOutbound({ type: 'webview/ready', data: undefined });
+  await flush();
+  bridge.routeOutbound({ type: 'webview/ready', data: undefined });
+  await flush();
+  assert.deepEqual(ofType('editor/capabilities'), [
+    { dictation: { recorder: 'webview' } },
+    { dictation: { recorder: 'webview' } },
+  ]);
+  assert.deepEqual(ofType('config/updated')[0].chat.transcription, { providers: ['openai'] });
+});
+
+test('an older server without transcription never gets the mic', async () => {
+  const bridge = dictationBridge({});
+  bridge.routeOutbound({ type: 'webview/ready', data: undefined });
+  await flush();
+  assert.deepEqual(ofType('editor/capabilities'), []);
+  assert.equal('transcription' in ofType('config/updated')[0].chat, false);
+});
+
+test('audio/transcribe answers the webview with the text, or the error to show', async () => {
+  const bridge = dictationBridge({ transcription: { providers: ['openai'] } });
+  const sent = [];
+  const outcomes = [
+    async (body) => { sent.push(body); return { text: 'hello', provider: 'openai', model: 'openai/whisper-1' }; },
+    async () => { throw Object.assign(new Error('Log into openai to transcribe audio.'), { status: 422, code: 'transcription_failed' }); },
+    async () => { throw Object.assign(new Error('Method audio/transcribe not found'), { status: 404, code: 'method_not_found' }); },
+    async () => { throw new Error('Failed to fetch'); },
+  ];
+  for (const [i, outcome] of outcomes.entries()) {
+    bridge.api.transcribe = outcome;
+    bridge.routeOutbound({
+      type: 'audio/transcribe',
+      data: { requestId: `r${i}`, chatId: 'chat-1', model: 'openai/gpt-5', audio: 'UklGRg==', mimeType: 'audio/wav' },
+    });
+    await flush();
+  }
+  assert.deepEqual(sent, [{ audio: 'UklGRg==', mimeType: 'audio/wav', chatId: 'chat-1', model: 'openai/gpt-5', language: undefined }]);
+  const replies = ofType('audio/transcribe');
+  assert.deepEqual(replies[0], { requestId: 'r0', text: 'hello', provider: 'openai', model: 'openai/whisper-1' });
+  assert.deepEqual(replies[1], { requestId: 'r1', error: { code: 'transcription_failed', message: 'Log into openai to transcribe audio.' } });
+  assert.equal(replies[2].error.code, 'method_not_found');
+  assert.equal(replies[3].error.code, 'network_error');
+  assert.equal(replies.length, 4);
+});

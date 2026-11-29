@@ -713,6 +713,7 @@ export class WebBridge {
         chats: data.chats,
         config: this.buildSessionConfig(data),
         trust: data.trust ?? false,
+        dictationSupported: Array.isArray(data.transcription?.providers),
       };
     } catch (err) {
       console.error('[Bridge] Failed to parse session:connected', err);
@@ -1251,6 +1252,7 @@ export class WebBridge {
       dispatchInitialState: () => this.dispatchInitialState(),
       loadChatMessages: (chatId) => this.loadChatMessages(chatId),
       reportError: (message) => this.onActionError?.(message),
+      isDictationSupported: () => this.sessionState?.dictationSupported === true,
     };
     handleOutbound(msg, ctx);
   }
@@ -1286,6 +1288,11 @@ export class WebBridge {
         selectAgent: data.selectAgent,
         variants: data.variants || [],
         selectedVariant: data.selectedVariant || null,
+        // Older servers don't send it: leave it out, so the webview keeps
+        // whatever a later config/updated tells.
+        ...(data.transcription && Array.isArray(data.transcription.providers)
+          ? { transcription: { providers: [...data.transcription.providers] } }
+          : {}),
       },
     };
   }

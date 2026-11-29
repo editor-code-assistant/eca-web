@@ -13,6 +13,8 @@ import type {
   SendPromptBody,
   SendPromptResponse,
   SessionResponse,
+  TranscribeBody,
+  TranscribeResponse,
 } from './types';
 import type { Protocol } from './utils';
 import { fetchWithTimeout, resolveBaseUrl } from './utils';
@@ -246,6 +248,29 @@ export class EcaRemoteApi {
     return this.request('/answer', {
       method: 'POST',
       body: { requestId, answer: answer ?? null, cancelled: !!cancelled },
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Voice dictation (audio/transcribe)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * How long a transcription may take (ms): uploading a long recording and
+   * the provider transcribing it, as long as the webview waits for it.
+   */
+  static readonly TRANSCRIBE_TIMEOUT_MS = 150_000;
+
+  /**
+   * Turn a recording into text with the provider of the chat's model.
+   * Throws with the server's user-facing message (status 422) when it
+   * can't, or `method_not_found` (404) when its transcription module is off.
+   */
+  async transcribe(body: TranscribeBody): Promise<TranscribeResponse> {
+    return this.request<TranscribeResponse>('/transcribe', {
+      method: 'POST',
+      body,
+      timeoutMs: EcaRemoteApi.TRANSCRIBE_TIMEOUT_MS,
     });
   }
 

@@ -50,6 +50,8 @@ export interface SessionResponse {
   selectAgent?: string;
   variants?: string[];
   selectedVariant?: string | null;
+  /** Only sent by servers offering `POST /api/v1/transcribe`. */
+  transcription?: TranscriptionInfo;
 }
 
 export interface ModelInfo {
@@ -109,6 +111,35 @@ export interface SendPromptBody {
 /** POST /api/v1/chats/:id/prompt — response */
 export interface SendPromptResponse {
   chatId: string;
+  model?: string;
+}
+
+/**
+ * The providers that can transcribe audio for voice dictation, as the
+ * server tells them in `config/updated`'s `chat.transcription` and in its
+ * session state. A chat offers dictation when its model's provider is one.
+ */
+export interface TranscriptionInfo {
+  providers: string[];
+}
+
+/** POST /api/v1/transcribe — request body, as `audio/transcribe` params. */
+export interface TranscribeBody {
+  /** The recording, base64-encoded. */
+  audio: string;
+  /** The recording's format, e.g. `audio/wav`. */
+  mimeType: string;
+  chatId?: string;
+  /** The chat's selected model: its provider transcribes. */
+  model?: string;
+  /** ISO-639-1 code of the speech, e.g. `en`. */
+  language?: string;
+}
+
+/** POST /api/v1/transcribe — response. */
+export interface TranscribeResponse {
+  text: string;
+  provider: string;
   model?: string;
 }
 
@@ -245,6 +276,12 @@ export interface SSESessionConnectedPayload {
   variants?: string[];
   selectedVariant?: string | null;
   trust?: boolean;
+  /**
+   * The providers that transcribe audio, as last notified. Only servers
+   * offering `POST /api/v1/transcribe` send it, so its presence tells the
+   * bridge it can offer voice dictation.
+   */
+  transcription?: TranscriptionInfo;
 }
 
 export interface SSETrustUpdatedPayload {
@@ -274,6 +311,8 @@ export interface SessionState {
   chats?: ChatSummary[];
   config?: SessionConfig;
   trust?: boolean;
+  /** Whether the server offers `POST /api/v1/transcribe` (voice dictation). */
+  dictationSupported?: boolean;
 }
 
 export interface SessionConfig {
@@ -285,6 +324,8 @@ export interface SessionConfig {
     selectAgent?: string;
     variants: string[];
     selectedVariant: string | null;
+    /** The providers that transcribe audio, when the server tells them. */
+    transcription?: TranscriptionInfo;
   };
 }
 
@@ -335,7 +376,27 @@ export type OutboundMessage =
   | { type: 'server/setTrust'; data: boolean }
   | { type: 'jobs/list'; data: { requestId?: string } }
   | { type: 'jobs/readOutput'; data: { requestId?: string; jobId: string } }
-  | { type: 'jobs/kill'; data: { requestId?: string; jobId: string } };
+  | { type: 'jobs/kill'; data: { requestId?: string; jobId: string } }
+  | { type: 'audio/transcribe'; data: AudioTranscribeData };
+
+/**
+ * `audio/transcribe` from the webview: a recording to turn into text. The
+ * bridge answers with a message of the same type, `AudioTranscribeReply`.
+ */
+export interface AudioTranscribeData {
+  requestId: string;
+  chatId?: string;
+  model?: string;
+  /** The recording, base64-encoded. */
+  audio: string;
+  mimeType: string;
+  language?: string;
+}
+
+/** The bridge's answer to `audio/transcribe`: the text, or an error to show. */
+export type AudioTranscribeReply =
+  | ({ requestId: string } & TranscribeResponse)
+  | { requestId: string; error: { code: string; message: string } };
 
 export interface UserPromptData {
   chatId?: string;
@@ -412,6 +473,8 @@ export type DispatchType =
   | 'chat/queryFiles'
   | 'editor/readInput'
   | 'editor/saveClipboardImage'
+  | 'editor/capabilities'
+  | 'audio/transcribe'
   | 'jobs/updated'
   | 'jobs/list'
   | 'jobs/readOutput'
