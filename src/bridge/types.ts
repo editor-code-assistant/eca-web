@@ -96,6 +96,33 @@ export interface RemoteChat {
   model?: string;
   agent?: string;
   variant?: string | null;
+  /** Only on a paged fetch (`limit`/`before`): where the page sits in the history. */
+  messagesMeta?: ChatHistoryMeta;
+  /** The chat's task list as ECA keeps it (its `task` tool's state). */
+  task?: StoredTaskState;
+}
+
+/** A chat's task list as ECA's `task` tool keeps it (GET /api/v1/chats/:id `task`). */
+export interface StoredTaskState {
+  nextId?: number;
+  activeSummary?: string | null;
+  tasks?: Array<{
+    id: number;
+    subject: string;
+    description?: string;
+    status: 'done' | 'in-progress' | 'pending';
+    priority?: string;
+    blockedBy?: number[];
+  }>;
+}
+
+/** GET /api/v1/chats/:id?limit= — the page's place in the whole history. */
+export interface ChatHistoryMeta {
+  total: number;
+  returned: number;
+  beforeCursor: string | null;
+  afterCursor: string | null;
+  compactionCursor: string | null;
 }
 
 /** POST /api/v1/chats/:id/prompt — request body */
@@ -355,6 +382,9 @@ export type OutboundMessage =
   | { type: 'chat/selectedModelChanged'; data: { model: string; chatId?: string; variant?: string } }
   | { type: 'chat/selectedAgentChanged'; data: { agent: string; chatId?: string } }
   | { type: 'chat/selectedVariantChanged'; data: { variant: string; chatId?: string } }
+  | { type: 'chat/history'; data: { requestId: string; chatId: string; before: string; limit?: number } }
+  | { type: 'chat/open'; data: { requestId?: string; chatId: string; limit?: number } }
+  | { type: 'chat/list'; data: { requestId?: string } }
   | { type: 'editor/openUrl'; data: { url: string } }
   | { type: 'editor/openFile'; data: unknown }
   | { type: 'editor/openGlobalConfig'; data: unknown }
@@ -464,6 +494,11 @@ export type DispatchType =
   | 'mcp/addServer'
   | 'mcp/removeServer'
   | 'chat/contentReceived'
+  | 'chat/batchContentReceived'
+  | 'chat/historyMeta'
+  | 'chat/history'
+  | 'chat/open'
+  | 'chat/list'
   | 'chat/cleared'
   | 'chat/deleted'
   | 'chat/opened'

@@ -15,7 +15,7 @@ import type { RemoteChat, StoredMessage } from './types';
 
 /** A cached chat entry with metadata for staleness checks. */
 export interface CachedChat {
-  /** The full chat object (with messages) as returned by the REST API. */
+  /** The chat (with its newest page of messages) as returned by the REST API. */
   chat: RemoteChat;
   /** Timestamp (epoch ms) of when this entry was last written or updated. */
   timestamp: number;
@@ -80,7 +80,7 @@ export class MessageCache {
   }
 
   /**
-   * Store a full chat in the cache (typically after a REST fetch).
+   * Store a chat (its newest page) in the cache (typically after a REST fetch).
    * Evicts the oldest entry if the cache is full.
    */
   set(host: string, chatId: string, chat: RemoteChat): void {

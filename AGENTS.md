@@ -116,6 +116,8 @@ ChatContentReceivedParams { type: 'toolCallPrepare', id, name, argumentsText }
 
 **Important:** During restore, live SSE `chat:content-received` events are suppressed (`this.restoring` flag) to prevent duplicate messages.
 
+A chat opens with its newest page only (`GET /chats/:id?limit=50`); the bridge sends `chat/historyMeta` and answers the webview's `chat/history` (older pages) and `chat/open` with a `limit` (open again after a stale cursor). A page edge can split a tool call from its result: the result's call is restored with it, and the older page skips it (`shownCalls`).
+
 ### 3. Connection Lifecycle
 
 ```

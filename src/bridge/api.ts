@@ -115,9 +115,17 @@ export class EcaRemoteApi {
     return this.request<ChatSummary[]>('/chats');
   }
 
-  /** Get a single chat with full message history. */
-  async getChat(chatId: string): Promise<RemoteChat> {
-    return this.request<RemoteChat>(`/chats/${chatId}`);
+  /**
+   * Get a single chat. Without `page` the full message history; with it the
+   * newest `limit` messages before `before` (an opaque cursor) and
+   * `messagesMeta` to page older ones. A stale cursor throws with status 409.
+   */
+  async getChat(chatId: string, page?: { limit?: number; before?: string }): Promise<RemoteChat> {
+    const query = new URLSearchParams();
+    if (page?.limit !== undefined) query.set('limit', String(page.limit));
+    if (page?.before) query.set('before', page.before);
+    const qs = query.toString();
+    return this.request<RemoteChat>(`/chats/${chatId}${qs ? `?${qs}` : ''}`);
   }
 
   /** Send a user prompt to a chat (creates the chat if it doesn't exist). */
