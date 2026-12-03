@@ -27,6 +27,13 @@ export interface OutboundContext {
   dispatchInitialState: () => Promise<void>;
   /** Lazy-load messages for a chat (fetches from server if not yet loaded). */
   loadChatMessages: (chatId: string) => Promise<boolean | 'not_found' | 'error'>;
+  /** A page of older messages before `before` (webview `chat/history`). */
+  loadHistoryPage: (chatId: string, before: string, limit?: number) => Promise<
+    | { contents: unknown[]; meta?: unknown }
+    | { error: { code: string; message: string } }
+  >;
+  /** Open a loaded chat again at its newest messages (webview `chat/open` with `limit`). */
+  reopenChat: (chatId: string) => Promise<boolean | 'not_found' | 'error'>;
   /** Tells the user an action failed (the shell shows it). */
   reportError: (message: string) => void;
   /**
@@ -252,6 +259,19 @@ export async function handleOutbound(
         }
         break;
 
+      // --- Long chats: the webview pages older messages itself ---
+      //
+      // A chat opens with its newest messages (`loadChatMessages`); as the
+      // reader scrolls up the webview asks for the page before them.
+      case 'chat/history': {
+        if (!data?.requestId) break;
+        const result = data.chatId && data.before
+          ? await ctx.loadHistoryPage(data.chatId, data.before, data.limit)
+          : { error: { code: 'invalid_params', message: 'chat/history needs chatId and before' } };
+        dispatch('chat/history', { requestId: data.requestId, ...result });
+        break;
+      }
+
       // --- Chat resume picker (not available in web — respond cleanly) ---
       //
       // The remote ECA server doesn't expose REST endpoints for
@@ -265,8 +285,18 @@ export async function handleOutbound(
       // `resumableChats = []`, which hides the resume-hint affordance
       // entirely. Users on the web client just don't see the picker,
       // rather than seeing a broken affordance that times out.
-      case 'chat/list':
+      //
+      // A `chat/open` with a `limit` is not the picker: it opens a loaded
+      // chat again at its newest messages (its history changed under the
+      // loaded part, e.g. a stale page cursor).
       case 'chat/open':
+        if (data?.chatId && data.limit !== undefined) {
+          const opened = await ctx.reopenChat(data.chatId);
+          if (data.requestId) dispatch(type, { requestId: data.requestId, ...reopenReply(data.chatId, opened) });
+          break;
+        }
+        // falls through: the resume picker
+      case 'chat/list':
         if (data.requestId) {
           dispatch(type, {
             requestId: data.requestId,
@@ -415,6 +445,16 @@ async function handleTranscribe(data: AudioTranscribeData, ctx: OutboundContext)
     reply = { requestId, error: transcribeError(err) };
   }
   ctx.dispatch('audio/transcribe', reply);
+}
+
+/** The webview's answer to a `chat/open` re-opening a chat (see `reopenChat`). */
+function reopenReply(
+  chatId: string,
+  opened: boolean | 'not_found' | 'error',
+): { found: true; chatId: string } | { found: false } | { error: { code: string; message: string } } {
+  if (opened === true) return { found: true, chatId };
+  if (opened === 'not_found') return { found: false };
+  return { error: { code: 'fetch_error', message: 'Could not open the chat again.' } };
 }
 
 /** The error to show for a failed transcription request. */

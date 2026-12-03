@@ -42,6 +42,7 @@ beforeEach(() => {
     'chat/cleared': 'cleared',
     'chat/opened': 'chatOpened',
     'chat/selectChat': 'selectChat',
+    'chat/historyMeta': 'setHistoryMeta',
   };
   globalThis.window = {
     // Apply the real reducers synchronously; this is not a browser event loop.
@@ -562,4 +563,185 @@ test('audio/transcribe answers the webview with the text, or the error to show',
   assert.equal(replies[2].error.code, 'method_not_found');
   assert.equal(replies[3].error.code, 'network_error');
   assert.equal(replies.length, 4);
+});
+
+// ── Long chats: opened at their newest page, older pages on demand ──
+
+const userText = (text, contentId) => ({ role: 'user', contentId, content: [{ type: 'text', text }] });
+const meta = (overrides = {}) => ({
+  total: 120, returned: 50, beforeCursor: 'cursor-70', afterCursor: null, compactionCursor: null, ...overrides,
+});
+
+test('a chat opens with its newest page and tells the webview where it sits in the history', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const asked = [];
+  bridge.api.getChat = async (chatId, page) => {
+    asked.push(page);
+    return idle({ messages: [userText('latest', 'c-1')], messagesMeta: meta() });
+  };
+  assert.equal(await bridge.loadChatMessages('chat-1'), true);
+  assert.deepEqual(asked, [{ limit: 50 }]);
+  assert.deepEqual(state.chats['chat-1'].history, { beforeCursor: 'cursor-70', total: 120, loaded: 50 });
+  assert.equal(state.chats['chat-1'].messages.length, 1);
+});
+
+test('a server without paging still opens the whole chat, with no history to page', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.getChat = async () => idle({ messages: [userText('one', 'c-1'), userText('two', 'c-2')] });
+  await bridge.loadChatMessages('chat-1');
+  assert.equal(state.chats['chat-1'].history, undefined);
+  assert.equal(ofType('chat/historyMeta').length, 0);
+  assert.equal(state.chats['chat-1'].messages.length, 2);
+});
+
+test('chat/history answers the page before the cursor as content events with its meta', async () => {
+  const bridge = bridgeFor(idle());
+  let asked;
+  bridge.api.getChat = async (chatId, page) => {
+    asked = [chatId, page];
+    return idle({ messages: [userText('older', 'c-0')], messagesMeta: meta({ returned: 1, beforeCursor: null }) });
+  };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70', limit: 200 } });
+  await flush();
+  assert.deepEqual(asked, ['chat-1', { limit: 200, before: 'cursor-70' }]);
+  const [reply] = ofType('chat/history');
+  assert.equal(reply.requestId, 'r1');
+  assert.equal(reply.meta.beforeCursor, null);
+  assert.deepEqual(reply.contents, [
+    { chatId: 'chat-1', role: 'user', content: { type: 'text', text: 'older', contentId: 'c-0' } },
+  ]);
+});
+
+test('a stale page cursor answers cursor_expired, so the webview opens the chat again', async () => {
+  const bridge = bridgeFor(idle());
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Cursor no longer points'), { status: 409, code: 'cursor_expired' }); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'gone' } });
+  await flush();
+  assert.equal(ofType('chat/history')[0].error.code, 'cursor_expired');
+});
+
+test('chat/open with a limit opens a loaded chat again at its newest page; without one it stays unsupported', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  let fetches = 0;
+  bridge.api.getChat = async () => { fetches++; return idle({ messages: [userText('latest', 'c-1')], messagesMeta: meta() }); };
+  await bridge.loadChatMessages('chat-1');
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  await flush();
+  await flush();
+  assert.equal(fetches, 2, 'fetched again although already loaded');
+  assert.deepEqual(ofType('chat/open')[0], { requestId: 'r1', found: true, chatId: 'chat-1' });
+  assert.equal(state.chats['chat-1'].messages.length, 1, 'cleared before the page replays');
+
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r2', chatId: 'chat-1' } });
+  await flush();
+  assert.equal(ofType('chat/open')[1].error.code, 'not_supported');
+});
+
+test('streamed tokens reach the webview as one batch per frame, in order with other events', async () => {
+  const frames = [];
+  globalThis.requestAnimationFrame = (cb) => { frames.push(cb); return frames.length; };
+  try {
+    const bridge = bridgeFor(idle());
+    await bridge.dispatchInitialState();
+    messages.length = 0;
+    const token = (text) => event('chat:content-received', { chatId: 'chat-1', role: 'assistant', content: { type: 'text', text } });
+    bridge.handleSSEEvent(token('Hel'));
+    bridge.handleSSEEvent(token('lo'));
+    assert.equal(ofType('chat/batchContentReceived').length, 0, 'held until the frame');
+    frames.shift()();
+    assert.deepEqual(ofType('chat/batchContentReceived').map((b) => b.length), [2]);
+
+    // Anything else sends what is held first.
+    bridge.handleSSEEvent(token(' world'));
+    bridge.handleSSEEvent(event('chat:content-received', {
+      chatId: 'chat-1', role: 'assistant', content: { type: 'toolCalled', id: 't1', name: 'eca_edit_file', outputs: [], error: false },
+    }));
+    const types = messages.map((m) => m.type);
+    assert.deepEqual(types.slice(-2), ['chat/contentReceived', 'chat/contentReceived']);
+    assert.equal(messages.at(-2).data.content.text, ' world');
+    frames.forEach((cb) => cb());
+    assert.equal(state.chats['chat-1'].messages.find((m) => m.type === 'text' && m.role === 'assistant').value, 'Hello world');
+  } finally {
+    delete globalThis.requestAnimationFrame;
+  }
+});
+
+const toolCall = (id) => ({ role: 'tool_call', content: { id, name: 'eca_read_file', arguments: { path: '/a' } } });
+const toolOutput = (id) => ({
+  role: 'tool_call_output',
+  content: { id, name: 'eca_read_file', arguments: { path: '/a' }, output: { contents: [{ type: 'text', text: 'ok' }] } },
+});
+
+test('a tool call a page edge splits from its result shows once, finished', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.getChat = async (chatId, page) => (page.before
+    ? idle({ messages: [userText('read it', 'c-1'), toolCall('t1')], messagesMeta: meta({ beforeCursor: null }) })
+    : idle({ messages: [toolOutput('t1'), userText('thanks', 'c-2')], messagesMeta: meta() }));
+  await bridge.loadChatMessages('chat-1');
+  const shown = () => state.chats['chat-1'].messages.filter((m) => m.type === 'toolCall');
+  assert.deepEqual(shown().map((t) => [t.id, t.status]), [['t1', 'succeeded']], 'the newest page restores the call with its result');
+
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70' } });
+  await flush();
+  const [reply] = ofType('chat/history');
+  assert.equal(reply.contents.filter((e) => e.content.type === 'toolCallPrepare').length, 0, 'the older page skips it');
+  state = chatSlice.reducer(state, chatSlice.actions.prependHistory({ chatId: 'chat-1', contents: reply.contents, meta: reply.meta }));
+  assert.deepEqual(shown().map((t) => [t.id, t.status]), [['t1', 'succeeded']]);
+  assert.equal(state.chats['chat-1'].messages[0].value, 'read it');
+});
+
+test('re-opening a chat while it loads waits for that load, then loads it anew', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const first = deferred();
+  let fetches = 0;
+  bridge.api.getChat = () => (++fetches === 1 ? first.promise : Promise.resolve(idle({ messagesMeta: meta() })));
+  const loading = bridge.loadChatMessages('chat-1');
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  await flush();
+  assert.equal(ofType('chat/open').length, 0, 'no answer before the content');
+  first.resolve(idle({ messagesMeta: meta() }));
+  await loading;
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(fetches, 2);
+  assert.deepEqual(ofType('chat/open'), [{ requestId: 'r1', found: true, chatId: 'chat-1' }]);
+});
+
+test('re-opening a chat deleted on the server meanwhile takes it off the chat list', async () => {
+  const bridge = bridgeFor(idle());
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Chat chat-1 does not exist'), { status: 404 }); };
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  for (let i = 0; i < 3; i++) await flush();
+  assert.deepEqual(ofType('chat/open'), [{ requestId: 'r1', found: false }]);
+  assert.equal(bridge.getChatEntries().some((e) => e.id === 'chat-1'), false);
+});
+
+test('a page that fails answers the server\'s error code, or why it could not ask', async () => {
+  const bridge = bridgeFor(idle());
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Chat chat-1 not found'), { status: 404, code: 'chat_not_found' }); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70' } });
+  await flush();
+  bridge.api.getChat = async () => { throw new Error('Failed to fetch'); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r2', chatId: 'chat-1', before: 'cursor-70' } });
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r3', chatId: 'chat-1' } });
+  await flush();
+  assert.deepEqual(ofType('chat/history').map((r) => [r.requestId, r.error.code]), [
+    ['r1', 'chat_not_found'], ['r3', 'invalid_params'], ['r2', 'fetch_error'],
+  ]);
+});
+
+test('streamed tokens leave the chat list alone; a new chat or title changes it', () => {
+  const bridge = bridgeFor(idle());
+  let changes = 0;
+  bridge.onChatListChanged(() => { changes++; });
+  const content = (chatId, content) => event('chat:content-received', { chatId, role: 'assistant', content });
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'a' }));
+  assert.equal(bridge.getChatEntries().length, 1, 'the first content lists the chat');
+  changes = 0;
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'b' }));
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'c' }));
+  assert.equal(changes, 0);
+  bridge.handleSSEEvent(content('chat-1', { type: 'metadata', title: 'Named' }));
+  bridge.handleSSEEvent(content('chat-2', { type: 'text', text: 'c' }));
+  assert.equal(changes, 2);
+  assert.equal(bridge.getChatEntries().find((e) => e.id === 'chat-1').title, 'Named');
 });

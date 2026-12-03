@@ -18,7 +18,13 @@
  */
 
 import { EcaRemoteApi } from './api';
-import { chatToPendingQuestions, chatToRestoreEvents } from './chat-restore';
+import {
+  callsStartedBefore,
+  chatToPendingQuestions,
+  chatToRestoreEvents,
+  messagesToRestoreEvents,
+  type RestoreEvent,
+} from './chat-restore';
 import { messageCache } from './message-cache';
 import { handleOutbound, type OutboundContext } from './outbound-handler';
 import { SSEClient, type SSEEvent } from './sse';
@@ -26,6 +32,7 @@ import type { Protocol } from './utils';
 import type {
   ActionErrorCallback,
   ChatEntry,
+  ChatHistoryMeta,
   ChatListChangeCallback,
   ChatSummary,
   MCPServerUpdatedParams,
@@ -50,6 +57,14 @@ const RECONNECT_BASE_DELAY_MS = 1_000;
 const RECONNECT_MAX_DELAY_MS = 15_000;
 /** Maximum number of reconnection attempts before giving up (~5 min with backoff). */
 const MAX_RECONNECT_ATTEMPTS = 30;
+
+/**
+ * Messages a chat opens with (its newest). Older ones are paged in by the
+ * webview as the reader scrolls up (`chat/history`), so a long chat no
+ * longer loads, converts and renders its whole history at once. Same page
+ * size as the webview asks for.
+ */
+const HISTORY_PAGE = 50;
 
 export class WebBridge {
   private api: EcaRemoteApi;
@@ -85,15 +100,26 @@ export class WebBridge {
   private onActionError: ActionErrorCallback | null = null;
 
   /**
-   * IDs of chats whose full message history has been fetched from the REST API
-   * and dispatched to the webview. Used to avoid redundant loads when switching
-   * back to a previously viewed chat.
+   * IDs of chats whose messages (their newest page, older ones are paged in
+   * by the webview) have been fetched from the REST API and dispatched to
+   * the webview. Used to avoid redundant loads when switching back to a
+   * previously viewed chat.
    *
    * Note: chats that only received live SSE events (e.g. a running chat that
    * started streaming before the user opened it) are NOT in this set — they
    * need a full REST fetch to load the earlier messages.
    */
   private loadedChatIds = new Set<string>();
+
+  /** Chat loads on their way, by chat ID (see `loadChatMessages`). */
+  private chatLoads = new Map<string, Promise<boolean | 'not_found' | 'error'>>();
+
+  /**
+   * Per chat, the tool calls restored with their result because a page edge
+   * split them (see `messagesToRestoreEvents`): the older page holding the
+   * call itself must not restore it again.
+   */
+  private splitCallIds = new Map<string, Set<string>>();
 
   /** Questions received during a lazy history load must wait for chat creation. */
   private loadingChatIds = new Set<string>();
@@ -455,6 +481,8 @@ export class WebBridge {
     this.restoring = true;
     try {
       this.loadedChatIds.clear();
+      // A load from before the gap must not stand in for a fresh one.
+      this.chatLoads.clear();
       await this.restoreChats();
     } catch (err) {
       console.error('[Bridge] Failed to re-sync chats after reconnect:', err);
@@ -768,11 +796,14 @@ export class WebBridge {
           // carry new content, not the full history. A full REST fetch is needed
           // when the user selects this chat to load earlier messages.
           if (data.chatId && !this.subagentChatIds.has(data.chatId)) {
-            this.upsertChatEntry(data.chatId, {});
+            // Only a new chat or a new title changes the sidebar: notifying
+            // per streamed token re-rendered the whole app (sidebar and
+            // webview) for every token, a big cost on phones.
+            let listChanged = this.upsertChatEntry(data.chatId, {});
             if (data.content?.type === 'metadata' && data.content?.title) {
-              this.upsertChatEntry(data.chatId, { title: data.content.title });
+              listChanged = this.upsertChatEntry(data.chatId, { title: data.content.title }) || listChanged;
             }
-            this.notifyChatListChange();
+            if (listChanged) this.notifyChatListChange();
 
             // Keep the message cache incrementally updated so that reconnects
             // and tab switches can restore from cache without a full REST fetch.
@@ -792,6 +823,7 @@ export class WebBridge {
           this.dispatch('chat/deleted', data.chatId);
           this.removeChatEntry(data.chatId);
           this.loadedChatIds.delete(data.chatId);
+          this.splitCallIds.delete(data.chatId);
           messageCache.invalidate(this.host, data.chatId);
           this.notifyChatListChange();
           break;
@@ -1062,6 +1094,16 @@ export class WebBridge {
     if (this.disposed) return 'error';
     if (this.loadedChatIds.has(chatId)) return true;
 
+    // One load per chat at a time: a second ask waits for the first.
+    const inFlight = this.chatLoads.get(chatId);
+    if (inFlight) return inFlight;
+    const load = this.restoreChatMessages(chatId).finally(() => this.chatLoads.delete(chatId));
+    this.chatLoads.set(chatId, load);
+    return load;
+  }
+
+  /** The load itself (see `loadChatMessages`). */
+  private async restoreChatMessages(chatId: string): Promise<boolean | 'not_found' | 'error'> {
     this.loadingChatIds.add(chatId);
     try {
       console.log(`[Bridge] Loading messages for chat ${chatId}`);
@@ -1089,11 +1131,12 @@ export class WebBridge {
       // Clear any partial content the webview may already have from live SSE
       // events (e.g. a running chat that streamed new content before the user
       // clicked on it), or stale content from a previous session (reconnect).
-      // This prevents duplicates when we replay the full history.
+      // This prevents duplicates when we replay the history.
       // Safe for non-existent chats — the reducer no-ops via an existence guard.
       this.dispatch('chat/cleared', { chatId, messages: true });
 
       const events = chatToRestoreEvents(chat);
+      this.splitCallIds.set(chatId, callsStartedBefore(chat.messages ?? []));
 
       // Always dispatch at least one event so the webview's Redux store
       // creates the chat entry (the addContentReceived reducer auto-creates
@@ -1111,6 +1154,12 @@ export class WebBridge {
       // of magnitude faster than dispatching each event individually (which
       // would cause N separate Immer drafts and N React renders).
       this.dispatch('chat/batchContentReceived', events);
+
+      // A paged fetch: where the loaded messages sit in the history, so the
+      // webview offers (and loads, on scrolling up) the older ones.
+      if (chat.messagesMeta) {
+        this.dispatch('chat/historyMeta', { chatId, meta: chat.messagesMeta });
+      }
 
       // The chat's own model, agent and variant, scoped to it, as ECA sends
       // editors when they reopen a chat: otherwise it shows the session
@@ -1162,7 +1211,8 @@ export class WebBridge {
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       try {
-        return await this.api.getChat(chatId);
+        // The newest page only; servers without paging send the whole chat.
+        return await this.api.getChat(chatId, { limit: HISTORY_PAGE });
       } catch (err: any) {
         // Don't retry on 404 — the chat is definitively gone.
         // Check both the HTTP status code (attached by api.request()) and
@@ -1181,6 +1231,66 @@ export class WebBridge {
       }
     }
     return WebBridge.CHAT_FETCH_ERROR;
+  }
+
+  /**
+   * A page of older messages for the webview (`chat/history`): the newest
+   * `limit` before the cursor, as content events, with where they sit in
+   * the history. A stale cursor answers `cursor_expired`: the webview then
+   * opens the chat again at its newest messages (`reopenChat`).
+   */
+  async loadHistoryPage(
+    chatId: string,
+    before: string,
+    limit?: number,
+  ): Promise<
+    | { contents: RestoreEvent[]; meta?: ChatHistoryMeta }
+    | { error: { code: string; message: string } }
+  > {
+    if (this.disposed) return { error: { code: 'disconnected', message: 'Not connected to the server.' } };
+    try {
+      // Read before asking: the chat may load anew meanwhile (reconnect,
+      // reopen), and this page must not add to the new load's calls.
+      const split = this.splitCallIds.get(chatId) ?? new Set<string>();
+      const page = await this.api.getChat(chatId, { limit: limit ?? HISTORY_PAGE, before });
+      const messages = page.messages ?? [];
+      const contents = messagesToRestoreEvents(chatId, messages, split);
+      // Calls this page splits from their result in turn, for the page before it.
+      if ((this.splitCallIds.get(chatId) ?? split) === split) {
+        callsStartedBefore(messages).forEach((id) => split.add(id));
+        this.splitCallIds.set(chatId, split);
+      }
+      return { contents, ...(page.messagesMeta ? { meta: page.messagesMeta } : {}) };
+    } catch (err: any) {
+      // The server's code (`cursor_expired`, `chat_not_found`), else by status.
+      const message = String(err?.message ?? err);
+      const code = typeof err?.code === 'string' ? err.code
+        : err?.status === 409 ? 'cursor_expired'
+          : err?.status === 404 ? 'chat_not_found'
+            : 'fetch_error';
+      return { error: { code, message } };
+    }
+  }
+
+  /**
+   * Open a loaded chat again at its newest messages (webview `chat/open`
+   * with a `limit`): its history changed in a way the loaded part can't
+   * follow, e.g. a stale page cursor. A load already on its way may predate
+   * that change, so it lands first and the chat loads anew after it.
+   */
+  async reopenChat(chatId: string): Promise<boolean | 'not_found' | 'error'> {
+    if (this.disposed) return 'error';
+    await this.chatLoads.get(chatId);
+    this.loadedChatIds.delete(chatId);
+    messageCache.invalidate(this.host, chatId);
+    const result = await this.loadChatMessages(chatId);
+    if (result === 'not_found') {
+      // Deleted on the server meanwhile, as `selectChat` handles it.
+      this.removeChatEntry(chatId);
+      if (this.currentChatId === chatId) this.currentChatId = null;
+      this.notifyChatListChange();
+    }
+    return result;
   }
 
   /**
@@ -1213,6 +1323,8 @@ export class WebBridge {
     this.restoring = true;
     try {
       this.loadedChatIds.clear();
+      // A load from before the gap must not stand in for a fresh one.
+      this.chatLoads.clear();
       await this.restoreChats();
     } catch (err) {
       console.error('[Bridge] Retry of chat restore failed:', err);
@@ -1251,6 +1363,8 @@ export class WebBridge {
       setCurrentChatId: (id) => { this.currentChatId = id; },
       dispatchInitialState: () => this.dispatchInitialState(),
       loadChatMessages: (chatId) => this.loadChatMessages(chatId),
+      loadHistoryPage: (chatId, before, limit) => this.loadHistoryPage(chatId, before, limit),
+      reopenChat: (chatId) => this.reopenChat(chatId),
       reportError: (message) => this.onActionError?.(message),
       isDictationSupported: () => this.sessionState?.dictationSupported === true,
     };
@@ -1297,9 +1411,55 @@ export class WebBridge {
     };
   }
 
-  /** Dispatch a message to the webview via window.postMessage. */
+  /**
+   * Streamed content types that only update the chat's state (no webview
+   * side effects such as `editor/refresh` on a finished write tool), so a
+   * frame's worth of them can go as one `chat/batchContentReceived`.
+   */
+  private static readonly STREAM_DELTA_TYPES = new Set([
+    'text', 'reasonText', 'toolCallPrepare', 'toolCallRunning', 'usage',
+  ]);
+
+  /** Stream deltas waiting for the next frame (see `dispatch`). */
+  private pendingContent: unknown[] = [];
+
+  /**
+   * Dispatch a message to the webview via window.postMessage.
+   *
+   * Streamed deltas (tokens) are held until the next animation frame and
+   * sent as one batch: one Redux update and one render per frame instead
+   * of one per token, which phones can't keep up with on long chats. Any
+   * other message first sends what is held, so the order never changes.
+   * Without requestAnimationFrame (tests), or in a hidden tab (where it
+   * doesn't run, so held deltas would pile up), everything goes at once.
+   */
   private dispatch(type: string, data: unknown): void {
+    if (
+      type === 'chat/contentReceived'
+      && typeof requestAnimationFrame === 'function'
+      && !(typeof document !== 'undefined' && document.hidden)
+      && WebBridge.STREAM_DELTA_TYPES.has((data as { content?: { type?: string } })?.content?.type ?? '')
+    ) {
+      if (this.pendingContent.length === 0) requestAnimationFrame(() => this.flushContent());
+      this.pendingContent.push(data);
+      return;
+    }
+    this.flushContent();
     window.postMessage({ type, data }, '*');
+  }
+
+  /** Send the held stream deltas, one batch (see `dispatch`). */
+  private flushContent(): void {
+    if (this.pendingContent.length === 0) return;
+    const events = this.pendingContent;
+    this.pendingContent = [];
+    if (this.disposed) return;
+    window.postMessage(
+      events.length === 1
+        ? { type: 'chat/contentReceived', data: events[0] }
+        : { type: 'chat/batchContentReceived', data: events },
+      '*',
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -1312,9 +1472,13 @@ export class WebBridge {
   }
 
   /** Upsert a chat entry by ID (creates if missing, updates if present). */
-  private upsertChatEntry(id: string, partial: Partial<Omit<ChatEntry, 'id'>>): void {
+  private upsertChatEntry(id: string, partial: Partial<Omit<ChatEntry, 'id'>>): boolean {
     const idx = this.chatEntries.findIndex((e) => e.id === id);
     if (idx >= 0) {
+      // Nothing new (most streamed content): keep the list as is.
+      const entry = this.chatEntries[idx];
+      const keys = Object.keys(partial) as (keyof typeof partial)[];
+      if (keys.every((k) => entry[k] === partial[k])) return false;
       this.chatEntries = [
         ...this.chatEntries.slice(0, idx),
         { ...this.chatEntries[idx], ...partial },
@@ -1326,6 +1490,7 @@ export class WebBridge {
         { id, title: partial.title ?? `Chat`, status: partial.status ?? 'idle' },
       ];
     }
+    return true;
   }
 
   /** Remove a chat entry by ID. */

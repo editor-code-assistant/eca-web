@@ -96,6 +96,17 @@ export interface RemoteChat {
   model?: string;
   agent?: string;
   variant?: string | null;
+  /** Only on a paged fetch (`limit`/`before`): where the page sits in the history. */
+  messagesMeta?: ChatHistoryMeta;
+}
+
+/** GET /api/v1/chats/:id?limit= — the page's place in the whole history. */
+export interface ChatHistoryMeta {
+  total: number;
+  returned: number;
+  beforeCursor: string | null;
+  afterCursor: string | null;
+  compactionCursor: string | null;
 }
 
 /** POST /api/v1/chats/:id/prompt — request body */
@@ -464,6 +475,9 @@ export type DispatchType =
   | 'mcp/addServer'
   | 'mcp/removeServer'
   | 'chat/contentReceived'
+  | 'chat/batchContentReceived'
+  | 'chat/historyMeta'
+  | 'chat/history'
   | 'chat/cleared'
   | 'chat/deleted'
   | 'chat/opened'

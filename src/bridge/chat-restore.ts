@@ -81,15 +81,7 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
   if (!chat?.id) return events;
 
   // Replay stored messages
-  if (chat.messages?.length) {
-    for (const msg of mergeAdjacentReasons(chat.messages)) {
-      events.push(...storedMessageToEvents(chat.id, msg));
-      // After the message, even one showing nothing, as ECA replays it.
-      if (msg.turnUsage) {
-        events.push({ chatId: chat.id, role: 'system', content: { ...msg.turnUsage, type: 'turnUsage' } });
-      }
-    }
-  }
+  events.push(...messagesToRestoreEvents(chat.id, chat.messages ?? []));
 
   // Title metadata
   if (chat.title) {
@@ -110,6 +102,95 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
   }
 
   return events;
+}
+
+/**
+ * Stored messages (a whole chat or one page of it) → contentReceived
+ * events: consecutive reasons merged, each message ending a turn followed
+ * by its `turnUsage`. No title or status: a page of older messages has none.
+ *
+ * A page's edge can fall between a tool call and its result. The webview
+ * ignores a result for a call it doesn't have, so a result whose call is
+ * not in `messages` first restores the call itself (from what the result
+ * stored). The page before then holds that call again: `shownCallIds`
+ * (those already restored this way, see `callsStartedBefore`) skips it.
+ */
+export function messagesToRestoreEvents(
+  chatId: string,
+  messages: StoredMessage[],
+  shownCallIds?: ReadonlySet<string>,
+): RestoreEvent[] {
+  const events: RestoreEvent[] = [];
+  const started = new Set<string>();
+  for (const msg of mergeAdjacentReasons(messages)) {
+    const call = callOf(msg);
+    if (call && !call.result) started.add(call.id);
+    if (call?.result && !started.has(call.id)) events.push(...callStartedBefore(chatId, msg));
+    // A call restored with its result from the page after keeps only what its turn used.
+    const shown = !!call && !call.result && !!shownCallIds?.has(call.id);
+    if (!shown) events.push(...storedMessageToEvents(chatId, msg));
+    // After the message, even one showing nothing, as ECA replays it.
+    if (msg.turnUsage) {
+      events.push({ chatId, role: 'system', content: { ...msg.turnUsage, type: 'turnUsage' } });
+    }
+  }
+  return events;
+}
+
+/**
+ * Ids of the calls whose result is in `messages` but not the call: a page
+ * edge split them, the call is in the page before (see
+ * `messagesToRestoreEvents`).
+ */
+export function callsStartedBefore(messages: StoredMessage[]): Set<string> {
+  const started = new Set<string>();
+  const split = new Set<string>();
+  for (const msg of messages) {
+    const call = callOf(msg);
+    if (!call) continue;
+    if (!call.result) started.add(call.id);
+    else if (!started.has(call.id)) split.add(call.id);
+  }
+  return split;
+}
+
+/** The tool call a stored message starts or ends (`result`), if any. */
+function callOf(msg: StoredMessage): { id: string; result: boolean } | null {
+  switch (msg.role) {
+    case 'tool_call':
+      return { id: (msg.content as StoredToolCallContent).id, result: false };
+    case 'tool_call_output':
+      return { id: (msg.content as StoredToolCallOutputContent).id, result: true };
+    case 'server_tool_use':
+      return { id: (msg.content as StoredServerToolUseContent).id, result: false };
+    case 'server_tool_result':
+      return { id: (msg.content as StoredServerToolResultContent).toolUseId, result: true };
+    default:
+      return null;
+  }
+}
+
+/** The call of a result whose call is in an older page, from what the result stored. */
+function callStartedBefore(chatId: string, msg: StoredMessage): RestoreEvent[] {
+  if (msg.role === 'server_tool_result') {
+    const { toolUseId: id } = msg.content as StoredServerToolResultContent;
+    return convertServerToolUse(chatId, { ...msg, role: 'server_tool_use', content: { id, name: 'web_search' } });
+  }
+  const tco = msg.content as StoredToolCallOutputContent;
+  return convertToolCall(chatId, {
+    ...msg,
+    role: 'tool_call',
+    content: {
+      id: tco.id,
+      name: tco.name,
+      fullName: tco.fullName,
+      arguments: tco.arguments ?? {},
+      origin: tco.origin,
+      summary: tco.summary,
+      details: tco.details,
+      server: tco.server,
+    },
+  });
 }
 
 /**

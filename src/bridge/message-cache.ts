@@ -15,7 +15,7 @@ import type { RemoteChat, StoredMessage } from './types';
 
 /** A cached chat entry with metadata for staleness checks. */
 export interface CachedChat {
-  /** The full chat object (with messages) as returned by the REST API. */
+  /** The chat (with its newest page of messages) as returned by the REST API. */
   chat: RemoteChat;
   /** Timestamp (epoch ms) of when this entry was last written or updated. */
   timestamp: number;
