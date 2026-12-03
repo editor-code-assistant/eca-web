@@ -80,7 +80,7 @@ export class MessageCache {
   }
 
   /**
-   * Store a full chat in the cache (typically after a REST fetch).
+   * Store a chat (its newest page) in the cache (typically after a REST fetch).
    * Evicts the oldest entry if the cache is full.
    */
   set(host: string, chatId: string, chat: RemoteChat): void {

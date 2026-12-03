@@ -12,7 +12,7 @@
  * ECA's `eca.features.chat.replay`), so a restored chat looks as it did live.
  */
 
-import type { ChatContentReceivedParams } from '@webview/protocol';
+import type { ChatContentReceivedParams, TaskDetails } from '@webview/protocol';
 import type {
   AskQuestionData,
   RemoteChat,
@@ -72,8 +72,9 @@ export function storedMessageToEvents(chatId: string, msg: StoredMessage): Resto
  * 1. All stored messages → contentReceived events (consecutive reasons
  *    merged into one reasoning block, as ECA groups them live), each
  *    message ending a turn followed by what the turn used (`turnUsage`)
- * 2. Chat title → metadata event
- * 3. Running status → progress event (if still running)
+ * 2. The task list as it is now → a `task` result (see `taskStateEvent`)
+ * 3. Chat title → metadata event
+ * 4. Running status → progress event (if still running)
  */
 export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
   const events: RestoreEvent[] = [];
@@ -82,6 +83,10 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
 
   // Replay stored messages
   events.push(...messagesToRestoreEvents(chat.id, chat.messages ?? []));
+
+  // The task list as it is now (the page may not hold the call reporting it)
+  const task = taskStateEvent(chat);
+  if (task) events.push(task);
 
   // Title metadata
   if (chat.title) {
@@ -109,11 +114,12 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
  * events: consecutive reasons merged, each message ending a turn followed
  * by its `turnUsage`. No title or status: a page of older messages has none.
  *
- * A page's edge can fall between a tool call and its result. The webview
- * ignores a result for a call it doesn't have, so a result whose call is
- * not in `messages` first restores the call itself (from what the result
- * stored). The page before then holds that call again: `shownCallIds`
- * (those already restored this way, see `callsStartedBefore`) skips it.
+ * A page's edge can fall between tool calls and their results. The webview
+ * ignores a result for a call it doesn't have, so the calls of results
+ * whose call is not in `messages` (see `splitCallIds`) are restored first,
+ * from what their results stored: they came before everything here. The
+ * page before then holds those calls again: `shownCallIds` (the calls
+ * already restored this way) skips them.
  */
 export function messagesToRestoreEvents(
   chatId: string,
@@ -121,11 +127,13 @@ export function messagesToRestoreEvents(
   shownCallIds?: ReadonlySet<string>,
 ): RestoreEvent[] {
   const events: RestoreEvent[] = [];
-  const started = new Set<string>();
+  const split = splitCallIds(messages);
+  for (const msg of messages) {
+    const call = callOf(msg);
+    if (call?.result && split.has(call.id)) events.push(...callFromResult(chatId, msg));
+  }
   for (const msg of mergeAdjacentReasons(messages)) {
     const call = callOf(msg);
-    if (call && !call.result) started.add(call.id);
-    if (call?.result && !started.has(call.id)) events.push(...callStartedBefore(chatId, msg));
     // A call restored with its result from the page after keeps only what its turn used.
     const shown = !!call && !call.result && !!shownCallIds?.has(call.id);
     if (!shown) events.push(...storedMessageToEvents(chatId, msg));
@@ -138,11 +146,11 @@ export function messagesToRestoreEvents(
 }
 
 /**
- * Ids of the calls whose result is in `messages` but not the call: a page
- * edge split them, the call is in the page before (see
- * `messagesToRestoreEvents`).
+ * Ids of the calls whose result is in `messages` but not the call, in the
+ * order of their results: a page edge split them, the call is in the page
+ * before (see `messagesToRestoreEvents`).
  */
-export function callsStartedBefore(messages: StoredMessage[]): Set<string> {
+export function splitCallIds(messages: StoredMessage[]): Set<string> {
   const started = new Set<string>();
   const split = new Set<string>();
   for (const msg of messages) {
@@ -171,7 +179,7 @@ function callOf(msg: StoredMessage): { id: string; result: boolean } | null {
 }
 
 /** The call of a result whose call is in an older page, from what the result stored. */
-function callStartedBefore(chatId: string, msg: StoredMessage): RestoreEvent[] {
+function callFromResult(chatId: string, msg: StoredMessage): RestoreEvent[] {
   if (msg.role === 'server_tool_result') {
     const { toolUseId: id } = msg.content as StoredServerToolResultContent;
     return convertServerToolUse(chatId, { ...msg, role: 'server_tool_use', content: { id, name: 'web_search' } });
@@ -191,6 +199,53 @@ function callStartedBefore(chatId: string, msg: StoredMessage): RestoreEvent[] {
       server: tco.server,
     },
   });
+}
+
+/**
+ * The chat's task list as ECA keeps it now (`chat.task`), as the result
+ * of a `task` call: the task panel shows what the last one reported, and
+ * a chat opened at its newest messages may not hold it. Built as ECA's
+ * task tool builds its details. None from servers that don't send it.
+ */
+function taskStateEvent(chat: RemoteChat): RestoreEvent | null {
+  const state = chat.task;
+  if (!state || !Array.isArray(state.tasks)) return null;
+  const tasks = state.tasks;
+  const statusOf = new Map(tasks.map((t) => [t.id, t.status]));
+  const count = (status: string) => tasks.filter((t) => t.status === status).length;
+  const details: TaskDetails = {
+    type: 'task',
+    ...(state.activeSummary ? { activeSummary: state.activeSummary } : {}),
+    inProgressTaskIds: tasks.filter((t) => t.status === 'in-progress').map((t) => t.id),
+    tasks: tasks.map((t) => {
+      const blockedBy = [...(t.blockedBy ?? [])].sort((a, b) => a - b);
+      return {
+        id: t.id,
+        subject: t.subject,
+        description: t.description ?? '',
+        status: t.status,
+        priority: t.priority ?? 'medium',
+        // Blocked while a task it waits on isn't done.
+        isBlocked: blockedBy.some((id) => statusOf.get(id) !== 'done'),
+        ...(blockedBy.length ? { blockedBy } : {}),
+      };
+    }),
+    summary: { done: count('done'), inProgress: count('in-progress'), pending: count('pending'), total: tasks.length },
+  };
+  return {
+    chatId: chat.id,
+    role: 'assistant',
+    content: {
+      type: 'toolCalled',
+      id: 'eca-web-task-state',
+      name: 'task',
+      server: 'eca',
+      origin: 'native',
+      error: false,
+      outputs: [],
+      details,
+    } as any, // Details shape varies — safe cast
+  };
 }
 
 /**

@@ -19,7 +19,7 @@
 
 import { EcaRemoteApi } from './api';
 import {
-  callsStartedBefore,
+  splitCallIds,
   chatToPendingQuestions,
   chatToRestoreEvents,
   messagesToRestoreEvents,
@@ -44,6 +44,7 @@ import type {
   SSESessionConnectedPayload,
   SSESessionMessagePayload,
   SSETrustUpdatedPayload,
+  StoredMessage,
   TrustChangeCallback,
   WorkspaceFolder,
 } from './types';
@@ -65,6 +66,9 @@ const MAX_RECONNECT_ATTEMPTS = 30;
  * size as the webview asks for.
  */
 const HISTORY_PAGE = 50;
+
+/** Longest streamed tokens wait for a frame before going anyway (see `dispatch`). */
+const HELD_CONTENT_MAX_MS = 100;
 
 export class WebBridge {
   private api: EcaRemoteApi;
@@ -115,11 +119,19 @@ export class WebBridge {
   private chatLoads = new Map<string, Promise<boolean | 'not_found' | 'error'>>();
 
   /**
-   * Per chat, the tool calls restored with their result because a page edge
-   * split them (see `messagesToRestoreEvents`): the older page holding the
-   * call itself must not restore it again.
+   * Bumped when a reconnect reloads the chats: a load started before it
+   * answers stale data, so it shows nothing (see `restoreChatMessages`).
    */
-  private splitCallIds = new Map<string, Set<string>>();
+  private loadGeneration = 0;
+
+  /**
+   * Per chat, by the cursor of the page before: the tool calls a batch
+   * restored with their result because its edge split them (see
+   * `messagesToRestoreEvents`). That older page holds the calls themselves
+   * and must not restore them again. Keyed by cursor (stable while the
+   * history is) so a page answered across a reload still finds its own.
+   */
+  private shownCalls = new Map<string, Map<string, Set<string>>>();
 
   /** Questions received during a lazy history load must wait for chat creation. */
   private loadingChatIds = new Set<string>();
@@ -483,6 +495,7 @@ export class WebBridge {
       this.loadedChatIds.clear();
       // A load from before the gap must not stand in for a fresh one.
       this.chatLoads.clear();
+      this.loadGeneration++;
       await this.restoreChats();
     } catch (err) {
       console.error('[Bridge] Failed to re-sync chats after reconnect:', err);
@@ -823,7 +836,7 @@ export class WebBridge {
           this.dispatch('chat/deleted', data.chatId);
           this.removeChatEntry(data.chatId);
           this.loadedChatIds.delete(data.chatId);
-          this.splitCallIds.delete(data.chatId);
+          this.shownCalls.delete(data.chatId);
           messageCache.invalidate(this.host, data.chatId);
           this.notifyChatListChange();
           break;
@@ -1097,7 +1110,10 @@ export class WebBridge {
     // One load per chat at a time: a second ask waits for the first.
     const inFlight = this.chatLoads.get(chatId);
     if (inFlight) return inFlight;
-    const load = this.restoreChatMessages(chatId).finally(() => this.chatLoads.delete(chatId));
+    const load = this.restoreChatMessages(chatId).finally(() => {
+      // Only its own entry: a reconnect may have started a newer load.
+      if (this.chatLoads.get(chatId) === load) this.chatLoads.delete(chatId);
+    });
     this.chatLoads.set(chatId, load);
     return load;
   }
@@ -1116,8 +1132,11 @@ export class WebBridge {
         console.log(`[Bridge] Cache hit for chat ${chatId} (${chat.messages?.length ?? 0} msgs)`);
       } else {
         // Cache miss — fetch from server with retries
+        const generation = this.loadGeneration;
         const result = await this.fetchChatWithRetry(chatId);
         if (this.disposed) return 'error';
+        // A reconnect reloaded the chats meanwhile: this answer predates it.
+        if (generation !== this.loadGeneration) return 'error';
         if (result === WebBridge.CHAT_NOT_FOUND) return 'not_found';
         if (result === WebBridge.CHAT_FETCH_ERROR) return 'error';
         chat = result;
@@ -1136,7 +1155,8 @@ export class WebBridge {
       this.dispatch('chat/cleared', { chatId, messages: true });
 
       const events = chatToRestoreEvents(chat);
-      this.splitCallIds.set(chatId, callsStartedBefore(chat.messages ?? []));
+      this.shownCalls.delete(chatId);
+      this.recordShownCalls(chatId, chat.messagesMeta, chat.messages ?? []);
 
       // Always dispatch at least one event so the webview's Redux store
       // creates the chat entry (the addContentReceived reducer auto-creates
@@ -1249,27 +1269,31 @@ export class WebBridge {
   > {
     if (this.disposed) return { error: { code: 'disconnected', message: 'Not connected to the server.' } };
     try {
-      // Read before asking: the chat may load anew meanwhile (reconnect,
-      // reopen), and this page must not add to the new load's calls.
-      const split = this.splitCallIds.get(chatId) ?? new Set<string>();
       const page = await this.api.getChat(chatId, { limit: limit ?? HISTORY_PAGE, before });
       const messages = page.messages ?? [];
-      const contents = messagesToRestoreEvents(chatId, messages, split);
-      // Calls this page splits from their result in turn, for the page before it.
-      if ((this.splitCallIds.get(chatId) ?? split) === split) {
-        callsStartedBefore(messages).forEach((id) => split.add(id));
-        this.splitCallIds.set(chatId, split);
-      }
+      const contents = messagesToRestoreEvents(chatId, messages, this.shownCalls.get(chatId)?.get(before));
+      this.recordShownCalls(chatId, page.messagesMeta, messages);
       return { contents, ...(page.messagesMeta ? { meta: page.messagesMeta } : {}) };
-    } catch (err: any) {
+    } catch (err: unknown) {
       // The server's code (`cursor_expired`, `chat_not_found`), else by status.
-      const message = String(err?.message ?? err);
-      const code = typeof err?.code === 'string' ? err.code
-        : err?.status === 409 ? 'cursor_expired'
-          : err?.status === 404 ? 'chat_not_found'
+      const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
+      const message = String(e?.message ?? err);
+      const code = typeof e?.code === 'string' ? e.code
+        : e?.status === 409 ? 'cursor_expired'
+          : e?.status === 404 ? 'chat_not_found'
             : 'fetch_error';
       return { error: { code, message } };
     }
+  }
+
+  /** Note the calls a batch split from their results for the page before it (see `shownCalls`). */
+  private recordShownCalls(chatId: string, meta: ChatHistoryMeta | undefined, messages: StoredMessage[]): void {
+    if (!meta?.beforeCursor) return;
+    const split = splitCallIds(messages);
+    if (split.size === 0) return;
+    const byCursor = this.shownCalls.get(chatId) ?? new Map<string, Set<string>>();
+    byCursor.set(meta.beforeCursor, split);
+    this.shownCalls.set(chatId, byCursor);
   }
 
   /**
@@ -1296,7 +1320,7 @@ export class WebBridge {
   /**
    * Replay SSE events that were queued while restoring or lazily loading a chat.
    * Called in the `finally` blocks of `dispatchInitialState()`,
-   * `syncAfterReconnect()`, and `loadChatMessages()`.
+   * `syncAfterReconnect()`, and `restoreChatMessages()`.
    */
   private flushRestoreQueue(): void {
     if (this.disposed || this.restoring) return;
@@ -1325,6 +1349,7 @@ export class WebBridge {
       this.loadedChatIds.clear();
       // A load from before the gap must not stand in for a fresh one.
       this.chatLoads.clear();
+      this.loadGeneration++;
       await this.restoreChats();
     } catch (err) {
       console.error('[Bridge] Retry of chat restore failed:', err);
@@ -1440,7 +1465,12 @@ export class WebBridge {
       && !(typeof document !== 'undefined' && document.hidden)
       && WebBridge.STREAM_DELTA_TYPES.has((data as { content?: { type?: string } })?.content?.type ?? '')
     ) {
-      if (this.pendingContent.length === 0) requestAnimationFrame(() => this.flushContent());
+      if (this.pendingContent.length === 0) {
+        requestAnimationFrame(() => this.flushContent());
+        // Frames can stall while the tab is visible (e.g. a busy main thread):
+        // held tokens still go within a moment.
+        setTimeout(() => this.flushContent(), HELD_CONTENT_MAX_MS);
+      }
       this.pendingContent.push(data);
       return;
     }
@@ -1471,7 +1501,10 @@ export class WebBridge {
     this.onChatListChange?.([...this.chatEntries], this.currentChatId);
   }
 
-  /** Upsert a chat entry by ID (creates if missing, updates if present). */
+  /**
+   * Upsert a chat entry by ID (creates if missing, updates if present).
+   * Returns whether the list changed (an entry already so is left as is).
+   */
   private upsertChatEntry(id: string, partial: Partial<Omit<ChatEntry, 'id'>>): boolean {
     const idx = this.chatEntries.findIndex((e) => e.id === id);
     if (idx >= 0) {

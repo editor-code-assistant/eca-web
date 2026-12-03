@@ -266,7 +266,7 @@ export async function handleOutbound(
       case 'chat/history': {
         if (!data?.requestId) break;
         const result = data.chatId && data.before
-          ? await ctx.loadHistoryPage(data.chatId, data.before, data.limit)
+          ? await ctx.loadHistoryPage(data.chatId, data.before, typeof data.limit === 'number' ? data.limit : undefined)
           : { error: { code: 'invalid_params', message: 'chat/history needs chatId and before' } };
         dispatch('chat/history', { requestId: data.requestId, ...result });
         break;
@@ -288,9 +288,10 @@ export async function handleOutbound(
       //
       // A `chat/open` with a `limit` is not the picker: it opens a loaded
       // chat again at its newest messages (its history changed under the
-      // loaded part, e.g. a stale page cursor).
+      // loaded part, e.g. a stale page cursor), with the bridge's page
+      // size, the same the webview asks for.
       case 'chat/open':
-        if (data?.chatId && data.limit !== undefined) {
+        if (data?.chatId && typeof data.limit === 'number') {
           const opened = await ctx.reopenChat(data.chatId);
           if (data.requestId) dispatch(type, { requestId: data.requestId, ...reopenReply(data.chatId, opened) });
           break;
