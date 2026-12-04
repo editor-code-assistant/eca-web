@@ -66,6 +66,7 @@ export class WebBridge {
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private onReconnectionChange: ReconnectionCallback | null = null;
+  private reconnectedListeners = new Set<() => void>();
   /** Set to true once the bridge has successfully connected at least once. */
   private hasConnectedOnce = false;
 
@@ -466,6 +467,16 @@ export class WebBridge {
 
   private notifyReconnection(state: ReconnectionState): void {
     this.onReconnectionChange?.(state);
+    if (state.status === 'reconnected') this.reconnectedListeners.forEach((listener) => listener());
+  }
+
+  /**
+   * Calls `listener` each time the bridge reconnects; returns how to stop.
+   * Unlike onReconnection (RemoteSession's banner), any number can listen.
+   */
+  onReconnected(listener: () => void): () => void {
+    this.reconnectedListeners.add(listener);
+    return () => { this.reconnectedListeners.delete(listener); };
   }
 
   private cleanUpReconnect(): void {
@@ -613,6 +624,20 @@ export class WebBridge {
    */
   onActionErrored(cb: ActionErrorCallback): void {
     this.onActionError = cb;
+  }
+
+  /** Shows the user why an action of the shell (not the webview) failed, as the webview's. */
+  reportActionError(message: string): void {
+    this.onActionError?.(message);
+  }
+
+  /**
+   * The chat to open once connected, instead of the one given to the
+   * constructor (a notification was clicked meanwhile). Applies to the next
+   * restore of the chats: on connect, and on reconnect.
+   */
+  setPreferredChat(chatId: string): void {
+    this.preferredChatId = chatId;
   }
 
   /** Get the current trust mode. */

@@ -70,7 +70,12 @@ src/
 │
 ├── components/                 # Shared UI components
 │   ├── AppHeader.tsx/css       # Top navigation bar
+│   ├── ChatSidebar.tsx/css     # Chat list, trust and notifications toggles
 │   └── AppLayout.css           # Root layout
+│
+├── push/
+│   └── push.ts                 # Web Push: one service-worker registration and
+│                               # subscription per connection, kinds, chat links
 │
 ├── storage/                    # Persistence
 │   └── connections.ts          # localStorage for connection list & deep-links
@@ -80,6 +85,15 @@ src/
 │
 └── types/
     └── global.d.ts             # Window interface augmentation
+
+public/
+├── sw.js                       # Push service worker (registered per connection scope)
+├── manifest.webmanifest        # Installable app (iOS gives push only to it)
+└── icon-192.png, icon-512.png, badge-96.png
+
+tests/                          # node --test tests/<name>.test.mjs (TS via vite ssrLoadModule)
+├── chat-restore.test.mjs       # Bridge restore and outbound replies
+└── push.test.mjs               # push.ts with fake browser APIs; sw.js in node:vm
 
 eca-webview/                    # Git submodule — the shared webview UI
   src/

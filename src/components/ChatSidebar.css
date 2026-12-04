@@ -250,8 +250,9 @@
   color: #f14c4c;
 }
 
-/* ---- Trust toggle ---- */
-.chat-sidebar-trust {
+/* ---- Trust / notifications toggles ---- */
+.chat-sidebar-trust,
+.chat-sidebar-notify {
   display: flex;
   align-items: center;
   gap: 0.5rem;
@@ -268,23 +269,27 @@
   transition: background 0.12s, color 0.12s;
 }
 
-.chat-sidebar-trust:hover {
+.chat-sidebar-trust:hover,
+.chat-sidebar-notify:hover:not([aria-disabled='true']) {
   background: #1a1a2e;
   color: #8a9ab0;
 }
 
-.chat-sidebar-trust .codicon {
+.chat-sidebar-trust .codicon,
+.chat-sidebar-notify .codicon {
   font-size: 14px;
   flex-shrink: 0;
 }
 
-.chat-sidebar-trust-label {
+.chat-sidebar-trust-label,
+.chat-sidebar-notify-label {
   flex: 1;
   text-align: left;
   font-weight: 500;
 }
 
-.chat-sidebar-trust-dot {
+.chat-sidebar-trust-dot,
+.chat-sidebar-notify-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -292,7 +297,8 @@
   transition: background 0.15s;
 }
 
-.chat-sidebar-trust-dot.off {
+.chat-sidebar-trust-dot.off,
+.chat-sidebar-notify-dot.off {
   background: #5a6a7a;
 }
 
@@ -306,6 +312,62 @@
 
 .chat-sidebar-trust.trust-on:hover {
   color: #f77;
+}
+
+/* Notifications ON is a positive state, so it gets its own palette rather
+   than trust's deliberate red. */
+.chat-sidebar-notify-dot.on {
+  background: #4ec9b0;
+}
+
+.chat-sidebar-notify.notify-on {
+  color: #4ec9b0;
+}
+
+.chat-sidebar-notify.notify-on:hover {
+  color: #6fded0;
+}
+
+.chat-sidebar-notify[aria-disabled='true'] {
+  cursor: default;
+  opacity: 0.7;
+}
+
+.chat-sidebar-notify-hint {
+  padding: 0 0.75rem 0.6rem 2.25rem;
+  color: #5a6a7a;
+  font-size: 0.72rem;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+/* ---- Notification kind checkboxes ---- */
+.chat-sidebar-kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.75rem 0.7rem 2rem;
+  border-top: 1px solid #22223a;
+  flex-shrink: 0;
+}
+
+.chat-sidebar-kind {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: #5a6a7a;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.chat-sidebar-kind:hover {
+  color: #8a9ab0;
+}
+
+.chat-sidebar-kind input {
+  margin: 0;
+  accent-color: #4ec9b0;
+  cursor: pointer;
 }
 
 /* ---- Mobile hamburger button ---- */
