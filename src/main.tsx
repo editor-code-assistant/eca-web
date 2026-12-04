@@ -1,8 +1,13 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { App } from './App';
+import { sweepPushRegistrations } from './push/push';
+import { loadConnections } from './storage/connections';
 import '@webview/index.css';
 import './styles/web-theme.css';
+
+// The push registrations of connections no longer here go (see src/push/push.ts).
+void sweepPushRegistrations(loadConnections().map((c) => c.id));
 
 // Polyfill crypto.randomUUID for non-secure contexts (HTTP).
 // Mobile browsers only expose randomUUID() over HTTPS, but
