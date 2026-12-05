@@ -72,8 +72,9 @@ export function storedMessageToEvents(chatId: string, msg: StoredMessage): Resto
  * 1. All stored messages → contentReceived events (consecutive reasons
  *    merged into one reasoning block, as ECA groups them live), each
  *    message ending a turn followed by what the turn used (`turnUsage`)
- * 2. Chat title → metadata event
- * 3. Running status → progress event (if still running)
+ * 2. Tool calls waiting on the user's approval → their approval cards
+ * 3. Chat title → metadata event
+ * 4. Running status → progress event (if still running)
  */
 export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
   const events: RestoreEvent[] = [];
@@ -91,6 +92,10 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
     }
   }
 
+  // Tool calls waiting on the user's approval: not stored until they run
+  const approvals = pendingApprovalEvents(chat);
+  events.push(...approvals);
+
   // Title metadata
   if (chat.title) {
     events.push({
@@ -100,16 +105,55 @@ export function chatToRestoreEvents(chat: RemoteChat): RestoreEvent[] {
     });
   }
 
-  // Running indicator
+  // Running indicator, telling a call waits on the user as ECA does live
   if (chat.status === 'running') {
     events.push({
       chatId: chat.id,
       role: 'system',
-      content: { type: 'progress', state: 'running', text: 'Running...' },
+      content: {
+        type: 'progress',
+        state: 'running',
+        text: approvals.length ? 'Waiting for tool call approval' : 'Running...',
+      },
     });
   }
 
   return events;
+}
+
+/**
+ * The tool calls waiting on the user's approval, as ECA sends them live:
+ * prepared, then run with `manualApproval`, which the webview shows as the
+ * approval card. They're only in the snapshot (`pendingToolCalls`): a call
+ * is stored once it ran (or was rejected), so a page reloading (a phone
+ * back from the background) lost them, with no way to approve. Calls that
+ * ask the user (with a requestId) are questions, see `chatToPendingQuestions`.
+ *
+ * The snapshot covers only this chat: a call of one of its subagents
+ * waiting on approval isn't restored, until ECA tells those too.
+ */
+function pendingApprovalEvents(chat: RemoteChat): RestoreEvent[] {
+  return (chat.pendingToolCalls ?? []).flatMap((call): RestoreEvent[] => {
+    // An approved ask_user executing before it got its requestId looks the
+    // same, briefly: its live question then replaces the card.
+    if (!call.manualApproval || call.requestId) return [];
+    const fields = {
+      id: call.id,
+      name: call.name,
+      server: call.server,
+      origin: (call.origin as 'native' | 'mcp') || 'native',
+      manualApproval: true,
+      summary: call.summary,
+      details: call.details,
+    };
+    // Casts: the webview's types list `arguments` and type the details,
+    // though ECA sends an argument map and details of any shape (as live).
+    // The run's arguments replace the prepared text, as in ECA's replay.
+    return [
+      { chatId: chat.id, role: 'assistant', content: { type: 'toolCallPrepare', ...fields, argumentsText: '' } as any },
+      { chatId: chat.id, role: 'assistant', content: { type: 'toolCallRun', ...fields, arguments: call.arguments ?? {} } as any },
+    ];
+  });
 }
 
 /**
