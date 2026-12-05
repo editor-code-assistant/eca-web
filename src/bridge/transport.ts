@@ -1200,6 +1200,13 @@ export class WebBridge {
         });
       }
 
+      // An idle chat ends any turn the page still shows: one that ended while
+      // it was disconnected missed its idle event, and `chat/cleared` keeps
+      // the progress, so it stayed running, queued prompts and Stop did nothing.
+      if (chat.status === 'idle') {
+        events.push({ chatId, role: 'system', content: { type: 'progress', state: 'finished' } });
+      }
+
       // Batch-dispatch all events in a single postMessage → single Redux
       // dispatch → single Immer draft → single React render. This is orders
       // of magnitude faster than dispatching each event individually (which

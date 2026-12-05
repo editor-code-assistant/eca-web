@@ -13,6 +13,7 @@ let chatSlice;
 let messages;
 let state;
 let originalWindow;
+let originalLocalStorage;
 
 before(async () => {
   // Use the project's existing TS transformation; no test-only build or listener.
@@ -32,6 +33,17 @@ after(async () => { await vite?.close(); });
 
 beforeEach(() => {
   originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  // Node's own localStorage has no storage file here, and its methods throw.
+  const stored = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+      setItem: (key, value) => { stored.set(key, String(value)); },
+      removeItem: (key) => { stored.delete(key); },
+    },
+  });
   messages = [];
   state = chatSlice.getInitialState();
   messageCache.clear();
@@ -58,6 +70,8 @@ afterEach(() => {
   messageCache.clear();
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
   else delete globalThis.window;
+  if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage);
+  else delete globalThis.localStorage;
 });
 
 const host = 'synthetic.example:1234';
@@ -402,6 +416,40 @@ test('a reconnect keeps one approval card for a call still waiting', async () =>
   await bridge.syncAfterReconnect();
   assert.equal(toolCalls().length, 1);
   assert.equal(toolCalls()[0].status, 'run');
+});
+
+test('a turn that ended while disconnected no longer shows running after a reconnect', async () => {
+  const chat = idle({ messages: [{ role: 'user', contentId: 'c-1', content: [{ type: 'text', text: 'Run it' }] }] });
+  const bridge = bridgeFor({ ...chat, status: 'running' });
+  await bridge.dispatchInitialState();
+  assert.equal(state.chats['chat-1'].progress, 'Running...');
+  // Its idle event was lost with the connection; the snapshot tells it.
+  bridge.api.getChat = async () => chat;
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }] }));
+  await bridge.syncAfterReconnect();
+  assert.equal(state.chats['chat-1'].progress, undefined);
+});
+
+test('stopping a chat the server no longer runs ends the turn the page still shows', async () => {
+  const bridge = bridgeFor(snapshot({ pendingToolCalls: [] }));
+  await bridge.dispatchInitialState();
+  assert.equal(state.chats['chat-1'].progress, 'Running...');
+  const answer = (status) => async () => {
+    if (status === 200) return undefined;
+    throw Object.assign(new Error(`failed: ${status}`), { status });
+  };
+  const stop = async () => {
+    bridge.routeOutbound({ type: 'chat/promptStop', data: { chatId: 'chat-1' } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  bridge.api.request = answer(200);
+  await stop();
+  assert.equal(state.chats['chat-1'].progress, 'Running...', 'a stopped run ends with its own events');
+  bridge.api.request = answer(409);
+  await stop();
+  assert.equal(state.chats['chat-1'].progress, undefined);
+  bridge.api.request = answer(500);
+  await assert.rejects(bridge.api.stopPrompt('chat-1'));
 });
 
 test('a reconnect reloads the chat the user is viewing, which stays selected', async () => {
