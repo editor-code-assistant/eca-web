@@ -128,7 +128,7 @@ StoredMessage { role: 'tool_call', content: { id, name, arguments } }
 ChatContentReceivedParams { type: 'toolCallPrepare', id, name, argumentsText }
 ```
 
-**Important:** During restore, live SSE `chat:content-received` events are suppressed (`this.restoring` flag) to prevent duplicate messages.
+**Important:** Live SSE chat events are queued, then replayed after the snapshot, to prevent duplicates and stale state: all of them while restoring (`this.restoring`: initial restore, reconnect, retry), and those of a chat being opened, and of its subagents, while it loads (`loadingChatIds`, `LOADING_QUEUED_EVENTS`); other chats' events flow live. A new connection drops what was queued or loading before it. Trade-off: events queued before the server read the snapshot are applied on top of it, so a text delta it already has can show twice (tool-call events converge by id); an exact fix needs a server cursor.
 
 ### 3. Connection Lifecycle
 

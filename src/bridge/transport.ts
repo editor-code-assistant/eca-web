@@ -96,8 +96,14 @@ export class WebBridge {
    */
   private loadedChatIds = new Set<string>();
 
-  /** Questions received during a lazy history load must wait for chat creation. */
+  /** Chats being opened: their events wait for the snapshot (`LOADING_QUEUED_EVENTS`). */
   private loadingChatIds = new Set<string>();
+
+  /** The load in flight of each chat being opened, shared by its callers. */
+  private chatLoads = new Map<string, Promise<boolean | 'not_found' | 'error'>>();
+
+  /** Counts `session:connected`: a load of a previous connection is dropped. */
+  private connection = 0;
 
   /**
    * True after `disconnect()` has been called. Checked after every async
@@ -453,10 +459,12 @@ export class WebBridge {
     // server data. Messages that arrived during the disconnect gap will be
     // picked up by the REST fetch. The restoring flag prevents live SSE events
     // from racing with the restore.
+    // The chat the user is viewing is the one reloaded, and stays selected.
+    const viewedChatId = this.currentChatId;
     this.restoring = true;
     try {
       this.loadedChatIds.clear();
-      await this.restoreChats();
+      await this.restoreChats(viewedChatId);
     } catch (err) {
       console.error('[Bridge] Failed to re-sync chats after reconnect:', err);
     } finally {
@@ -530,6 +538,10 @@ export class WebBridge {
         // Chat was deleted on the server — remove stale sidebar entry.
         this.removeChatEntry(chatId);
         this.currentChatId = null;
+      } else if (!this.chatEntries.some((e) => e.id === chatId)) {
+        // Deleted while opening (its queued chat:deleted replayed after the
+        // snapshot): nothing to show.
+        if (this.currentChatId === chatId) this.currentChatId = null;
       } else if (this.currentChatId === chatId) {
         // Switch to the chat, unless the user picked another one meanwhile.
         // The restored content selects only a chat new to the webview, not
@@ -728,6 +740,13 @@ export class WebBridge {
     // History cached before this connection cannot tell us which questions are
     // still pending. Invalidate all chats for this host, including lazy loads.
     messageCache.invalidateAll(this.host);
+    // Events queued and chats being opened on a previous connection predate
+    // the snapshots this one restores from: replayed on them, the events would
+    // apply twice or go stale, and those loads miss what came in between.
+    this.restoreQueue = [];
+    this.chatLoads.clear();
+    this.loadingChatIds.clear();
+    this.connection++;
     try {
       const data: SSESessionConnectedPayload = JSON.parse(event.data);
       this.sessionState = {
@@ -763,7 +782,29 @@ export class WebBridge {
     'chat:ask-question',
   ]);
 
-  private handleSSEEvent(event: SSEEvent): void {
+  /**
+   * SSE event types queued, for the chat they're about, while it's being
+   * opened (`loadingChatIds`), and replayed after its snapshot: dispatched
+   * before, the snapshot would wipe what they added (`chat/cleared`), or an
+   * older one put back what they changed, e.g. leave a call that ran stuck
+   * waiting on approval. Events of its subagents (`parentChatId`) wait too,
+   * as they show in its tool calls. Events of other chats still flow live.
+   *
+   * Trade-off: events queued between the open and the server reading the
+   * snapshot are applied on top of it, so a text delta the snapshot already
+   * has can show twice (a narrow window; tool-call events converge by id).
+   * An exact fix needs a cursor from the server telling what it contains.
+   */
+  private static readonly LOADING_QUEUED_EVENTS = new Set([
+    'chat:content-received',
+    'chat:status-changed',
+    'chat:cleared',
+    'chat:deleted',
+    'chat:ask-question',
+  ]);
+
+  /** @param replayed The event was queued, and is replayed by `flushRestoreQueue()`. */
+  private handleSSEEvent(event: SSEEvent, replayed = false): void {
     if (this.disposed) return;
 
     // Queue all chat-mutating events while restoring to prevent duplicates,
@@ -778,8 +819,27 @@ export class WebBridge {
     try {
       const data = JSON.parse(event.data);
 
+      if (WebBridge.LOADING_QUEUED_EVENTS.has(event.event)
+        && (this.loadingChatIds.has(data?.chatId) || this.loadingChatIds.has(data?.parentChatId))) {
+        this.restoreQueue.push(event);
+        return;
+      }
+
       switch (event.event) {
         case 'chat:content-received':
+          // The webview ignores a run of a call it doesn't have: one prepared
+          // before a restore or an opening began (its prepare then wiped by
+          // the snapshot), which waited only after the snapshot was read. A
+          // prepare first creates it. Only for queued runs: the prepare
+          // replaces a call the webview has (its outputs, subagent messages),
+          // which a live run, always right after its prepares, never meets.
+          if (replayed && data.content?.type === 'toolCallRun') {
+            const { id, name, origin, server, summary, details, manualApproval } = data.content;
+            this.dispatch('chat/contentReceived', {
+              ...data,
+              content: { type: 'toolCallPrepare', id, name, origin, server, summary, details, manualApproval, argumentsText: '' },
+            });
+          }
           this.dispatch('chat/contentReceived', data);
 
           // Track subagent chat IDs so they never appear in the sidebar.
@@ -876,11 +936,7 @@ export class WebBridge {
 
         case 'chat:ask-question':
           messageCache.invalidate(this.host, data.chatId);
-          if (this.loadingChatIds.has(data.chatId)) {
-            this.restoreQueue.push(event);
-          } else {
-            this.dispatch('chat/askQuestion', data);
-          }
+          this.dispatch('chat/askQuestion', data);
           break;
 
         case 'jobs:updated':
@@ -951,8 +1007,12 @@ export class WebBridge {
    *
    * All chats returned by the server are shown in the sidebar — the server
    * is the authority on which chats are valid.
+   *
+   * @param viewedChatId The chat the user is viewing when re-syncing
+   *        (reconnect, retry): loaded first, so it is the one refreshed and
+   *        stays selected, before the preferred chat of the previous session.
    */
-  private async restoreChats(): Promise<void> {
+  private async restoreChats(viewedChatId: string | null = null): Promise<void> {
     let summaries: ChatSummary[] | undefined = this.sessionState?.chats;
 
     // Fallback: fetch summaries from REST if session:connected had none.
@@ -1000,15 +1060,21 @@ export class WebBridge {
     }
 
     // Build a priority-ordered list of chats to try loading.
-    // Preferred (from previous session) comes first, then most-recent-first.
+    // The viewed chat (when re-syncing) comes first, then the preferred one
+    // (from previous session), then most-recent-first.
     const candidates: ChatSummary[] = [];
+    // Tried even when missing from the summaries: a 404 then falls back.
+    const viewed: ChatSummary | null = viewedChatId
+      ? summaries.find((s) => s.id === viewedChatId) ?? ({ id: viewedChatId } as ChatSummary)
+      : null;
+    if (viewed) candidates.push(viewed);
     const preferred = this.preferredChatId
       ? summaries.find((s) => s.id === this.preferredChatId)
       : null;
-    if (preferred) candidates.push(preferred);
-    // Add remaining summaries in reverse order (most recent first), skipping preferred.
+    if (preferred && preferred.id !== viewed?.id) candidates.push(preferred);
+    // Add remaining summaries in reverse order (most recent first), skipping those above.
     for (let i = summaries.length - 1; i >= 0; i--) {
-      if (summaries[i].id !== preferred?.id) {
+      if (summaries[i].id !== viewed?.id && summaries[i].id !== preferred?.id) {
         candidates.push(summaries[i]);
       }
     }
@@ -1023,7 +1089,7 @@ export class WebBridge {
       if (this.disposed) return;
       if (result === true) {
         // Clear stale preferred if we had to fall back to a different chat.
-        if (preferred && candidate.id !== preferred.id) {
+        if (preferred && candidate.id !== preferred.id && candidate.id !== viewed?.id) {
           console.log(`[Bridge] Preferred chat ${this.preferredChatId} no longer exists, fell back to ${candidate.id}`);
           this.preferredChatId = null;
         }
@@ -1035,6 +1101,13 @@ export class WebBridge {
         // Chat is confirmed deleted on the server — remove stale sidebar entry.
         console.warn(`[Bridge] Chat ${candidate.id} no longer exists, removing from sidebar`);
         this.removeChatEntry(candidate.id);
+      } else if (candidate.id === viewed?.id) {
+        // The chat the user is viewing failed transiently: keep it selected
+        // and retry it, rather than switching the user to another chat.
+        console.warn(`[Bridge] Viewed chat ${candidate.id} failed to load (transient error), retrying it`);
+        this.scheduleRestoreRetry();
+        this.notifyChatListChange();
+        return;
       } else {
         // Transient error (timeout, network, 500) — keep the sidebar entry
         // so the user can retry later. Don't remove valid chats on flaky networks.
@@ -1051,21 +1124,26 @@ export class WebBridge {
 
       // If we had transient failures (not 404s), schedule a retry — the
       // server is likely temporarily unreachable after a page refresh.
-      if (hadTransientFailures && this.restoreRetryCount < WebBridge.MAX_RESTORE_RETRIES) {
-        this.restoreRetryCount++;
-        const delay = 2_000 * this.restoreRetryCount; // Increasing delay: 2s, 4s, 6s
-        console.log(`[Bridge] Scheduling automatic chat restore retry ${this.restoreRetryCount}/${WebBridge.MAX_RESTORE_RETRIES} in ${delay}ms...`);
-        setTimeout(() => {
-          if (!this.disposed && !this.loadedChatIds.size) {
-            this.retryRestoreChats();
-          }
-        }, delay);
-      } else if (hadTransientFailures) {
-        console.error(`[Bridge] Giving up after ${this.restoreRetryCount} restore retries. Chats may be available — try refreshing the page.`);
-      }
+      if (hadTransientFailures) this.scheduleRestoreRetry();
     }
 
     this.notifyChatListChange();
+  }
+
+  /** Schedule `retryRestoreChats()` with an increasing delay, up to MAX_RESTORE_RETRIES. */
+  private scheduleRestoreRetry(): void {
+    if (this.restoreRetryCount >= WebBridge.MAX_RESTORE_RETRIES) {
+      console.error(`[Bridge] Giving up after ${this.restoreRetryCount} restore retries. Chats may be available — try refreshing the page.`);
+      return;
+    }
+    this.restoreRetryCount++;
+    const delay = 2_000 * this.restoreRetryCount; // Increasing delay: 2s, 4s, 6s
+    console.log(`[Bridge] Scheduling automatic chat restore retry ${this.restoreRetryCount}/${WebBridge.MAX_RESTORE_RETRIES} in ${delay}ms...`);
+    setTimeout(() => {
+      if (!this.disposed && !this.loadedChatIds.size) {
+        this.retryRestoreChats();
+      }
+    }, delay);
   }
 
   /**
@@ -1087,6 +1165,22 @@ export class WebBridge {
     if (this.disposed) return 'error';
     if (this.loadedChatIds.has(chatId)) return true;
 
+    // The same chat opened twice shares one load: a second one would clear
+    // and replay its own, possibly older, snapshot after the first.
+    const inFlight = this.chatLoads.get(chatId);
+    if (inFlight) return inFlight;
+    const load = this.fetchAndRestoreChat(chatId);
+    this.chatLoads.set(chatId, load);
+    try {
+      return await load;
+    } finally {
+      if (this.chatLoads.get(chatId) === load) this.chatLoads.delete(chatId);
+    }
+  }
+
+  /** The load of `loadChatMessages()`, which shares it between callers. */
+  private async fetchAndRestoreChat(chatId: string): Promise<boolean | 'not_found' | 'error'> {
+    const connection = this.connection;
     this.loadingChatIds.add(chatId);
     try {
       console.log(`[Bridge] Loading messages for chat ${chatId}`);
@@ -1100,7 +1194,7 @@ export class WebBridge {
       } else {
         // Cache miss — fetch from server with retries
         const result = await this.fetchChatWithRetry(chatId);
-        if (this.disposed) return 'error';
+        if (this.disposed || connection !== this.connection) return 'error';
         if (result === WebBridge.CHAT_NOT_FOUND) return 'not_found';
         if (result === WebBridge.CHAT_FETCH_ERROR) return 'error';
         chat = result;
@@ -1129,6 +1223,13 @@ export class WebBridge {
           role: 'system' as const,
           content: { type: 'metadata', title: chat?.title ?? 'Chat' },
         });
+      }
+
+      // An idle chat ends any turn the page still shows: one that ended while
+      // it was disconnected missed its idle event, and `chat/cleared` keeps
+      // the progress, so it stayed running, queued prompts and Stop did nothing.
+      if (chat.status === 'idle') {
+        events.push({ chatId, role: 'system', content: { type: 'progress', state: 'finished' } });
       }
 
       // Batch-dispatch all events in a single postMessage → single Redux
@@ -1161,7 +1262,8 @@ export class WebBridge {
       console.error(`[Bridge] Failed to load messages for chat ${chatId}:`, err);
       return 'error';
     } finally {
-      this.loadingChatIds.delete(chatId);
+      // A load of this connection may have the chat now, not a dropped one.
+      if (connection === this.connection) this.loadingChatIds.delete(chatId);
       this.flushRestoreQueue();
     }
   }
@@ -1222,7 +1324,7 @@ export class WebBridge {
     console.log(`[Bridge] Replaying ${queued.length} queued SSE event(s) from restore window`);
 
     for (const event of queued) {
-      this.handleSSEEvent(event);
+      this.handleSSEEvent(event, true);
     }
   }
 
@@ -1235,10 +1337,12 @@ export class WebBridge {
     if (this.restoring || this.disposed) return;
 
     console.log('[Bridge] Retrying chat restore...');
+    // A chat the user picked meanwhile is the one to load.
+    const viewedChatId = this.currentChatId;
     this.restoring = true;
     try {
       this.loadedChatIds.clear();
-      await this.restoreChats();
+      await this.restoreChats(viewedChatId);
     } catch (err) {
       console.error('[Bridge] Retry of chat restore failed:', err);
     } finally {

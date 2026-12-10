@@ -128,12 +128,18 @@ export class EcaRemoteApi {
     });
   }
 
-  /** Stop an in-progress prompt. Ignores 409 (already stopped). */
-  async stopPrompt(chatId: string): Promise<void> {
-    return this.request(`/chats/${chatId}/stop`, {
-      method: 'POST',
-      allowStatus: [409],
-    });
+  /**
+   * Stop an in-progress prompt. A 409 (not running) is no error: it answers
+   * `false`, so the caller can end a turn the page still shows as running.
+   */
+  async stopPrompt(chatId: string): Promise<boolean> {
+    try {
+      await this.request(`/chats/${chatId}/stop`, { method: 'POST' });
+      return true;
+    } catch (err) {
+      if ((err as any)?.status === 409) return false;
+      throw err;
+    }
   }
 
   /** Steer a running prompt by injecting a message at the next turn boundary. */
