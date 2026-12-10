@@ -13,6 +13,7 @@ let chatSlice;
 let messages;
 let state;
 let originalWindow;
+let originalLocalStorage;
 
 before(async () => {
   // Use the project's existing TS transformation; no test-only build or listener.
@@ -32,6 +33,17 @@ after(async () => { await vite?.close(); });
 
 beforeEach(() => {
   originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  // Node's own localStorage has no storage file here, and its methods throw.
+  const stored = new Map();
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key) => (stored.has(key) ? stored.get(key) : null),
+      setItem: (key, value) => { stored.set(key, String(value)); },
+      removeItem: (key) => { stored.delete(key); },
+    },
+  });
   messages = [];
   state = chatSlice.getInitialState();
   messageCache.clear();
@@ -40,6 +52,7 @@ beforeEach(() => {
     'chat/contentReceived': 'addContentReceived',
     'chat/askQuestion': 'setPendingQuestion',
     'chat/cleared': 'cleared',
+    'chat/deleted': 'resetChat',
     'chat/opened': 'chatOpened',
     'chat/selectChat': 'selectChat',
     'chat/historyMeta': 'setHistoryMeta',
@@ -58,6 +71,8 @@ afterEach(() => {
   messageCache.clear();
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
   else delete globalThis.window;
+  if (originalLocalStorage) Object.defineProperty(globalThis, 'localStorage', originalLocalStorage);
+  else delete globalThis.localStorage;
 });
 
 const host = 'synthetic.example:1234';
@@ -323,6 +338,337 @@ test('a rejected call restores rejected, with its summary and reason', async () 
   assert.equal(tool.summary, '$ echo hi');
 });
 
+const waiting = (overrides = {}) => ({
+  id: 'tc-wait', name: 'shell_command', server: 'eca', origin: 'native',
+  arguments: { command: 'echo hi' }, summary: '$ echo hi', manualApproval: true,
+  ...overrides,
+});
+const awaitingApproval = (overrides = {}) => idle({
+  status: 'running', title: 'Synthetic chat',
+  messages: [{ role: 'user', contentId: 'c-1', content: [{ type: 'text', text: 'Run it' }] }],
+  pendingToolCalls: [waiting()],
+  ...overrides,
+});
+const toolCalls = (chatId = 'chat-1') => state.chats[chatId].messages.filter((m) => m.type === 'toolCall');
+
+/** A bridge over several chats, the last one restored first unless the user views another. */
+function bridgeForChats(...chats) {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const byId = new Map(chats.map((c) => [c.id, c]));
+  bridge.api.getChat = async (id) => byId.get(id);
+  bridge.handleSessionConnected(event('session:connected', { chats: chats.map((c) => ({ id: c.id })) }));
+  return { bridge, byId };
+}
+
+test('a reopened chat shows the approval card of a call waiting on the user', async () => {
+  const bridge = bridgeFor(awaitingApproval());
+  await bridge.dispatchInitialState();
+  const [tool] = toolCalls();
+  assert.equal(tool.id, 'tc-wait');
+  assert.equal(tool.status, 'run');
+  assert.equal(tool.manualApproval, true);
+  assert.equal(tool.summary, '$ echo hi');
+  assert.deepEqual(JSON.parse(tool.argumentsText), { command: 'echo hi' });
+});
+
+test('a waiting call restores after the stored messages and before the title and progress', () => {
+  const events = contents(awaitingApproval());
+  assert.deepEqual(events.map((c) => c.type), ['text', 'toolCallPrepare', 'toolCallRun', 'metadata', 'progress']);
+  assert.equal(events[1].argumentsText, '', 'the run\'s arguments replace it, as in ECA\'s replay');
+  assert.equal(events[4].text, 'Waiting for tool call approval', 'as ECA tells it live');
+  assert.equal(contents(awaitingApproval({ pendingToolCalls: [] })).at(-1).text, 'Running...');
+});
+
+test('approving from a restored card reaches the server', async () => {
+  const bridge = bridgeFor(awaitingApproval());
+  await bridge.dispatchInitialState();
+  let approved;
+  bridge.api.approveToolCall = async (...args) => { approved = args; };
+  bridge.routeOutbound({
+    type: 'chat/toolCallApprove', data: { chatId: 'chat-1', toolCallId: toolCalls()[0].id, save: 'session' },
+  });
+  assert.deepEqual(approved, ['chat-1', 'tc-wait', 'session']);
+});
+
+test('an ask_user waiting on approval gets its card, and one answering gets its question instead', () => {
+  const asking = waiting({ id: 'ask', name: 'ask_user', arguments: { question: 'Which?' } });
+  assert.deepEqual(contents(awaitingApproval({ pendingToolCalls: [asking] }))
+    .filter((c) => c.type === 'toolCallRun').map((c) => c.id), ['ask']);
+  assert.deepEqual(contents(awaitingApproval({ pendingToolCalls: [{ ...asking, requestId: 'request-1' }] }))
+    .filter((c) => c.type === 'toolCallRun'), []);
+});
+
+test('questions, calls not waiting on approval and older servers get no approval card', () => {
+  const chat = awaitingApproval({
+    pendingToolCalls: [
+      pending({ manualApproval: true }),
+      waiting({ id: 'auto', manualApproval: false }),
+      // An older server doesn't tell whether a call waits on approval.
+      waiting({ id: 'older', manualApproval: undefined }),
+    ],
+  });
+  assert.deepEqual(contents(chat).filter((c) => c.type === 'toolCallRun'), []);
+});
+
+test('a reconnect keeps one approval card for a call still waiting', async () => {
+  const bridge = bridgeFor(awaitingApproval());
+  await bridge.dispatchInitialState();
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }] }));
+  await bridge.syncAfterReconnect();
+  assert.equal(toolCalls().length, 1);
+  assert.equal(toolCalls()[0].status, 'run');
+});
+
+test('a turn that ended while disconnected no longer shows running after a reconnect', async () => {
+  const chat = idle({ messages: [{ role: 'user', contentId: 'c-1', content: [{ type: 'text', text: 'Run it' }] }] });
+  const bridge = bridgeFor({ ...chat, status: 'running' });
+  await bridge.dispatchInitialState();
+  assert.equal(state.chats['chat-1'].progress, 'Running...');
+  // Its idle event was lost with the connection; the snapshot tells it.
+  bridge.api.getChat = async () => chat;
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }] }));
+  await bridge.syncAfterReconnect();
+  assert.equal(state.chats['chat-1'].progress, undefined);
+});
+
+test('stopping a chat the server no longer runs ends the turn the page still shows', async () => {
+  const bridge = bridgeFor(snapshot({ pendingToolCalls: [] }));
+  await bridge.dispatchInitialState();
+  assert.equal(state.chats['chat-1'].progress, 'Running...');
+  const answer = (status) => async () => {
+    if (status === 200) return undefined;
+    throw Object.assign(new Error(`failed: ${status}`), { status });
+  };
+  const stop = async () => {
+    bridge.routeOutbound({ type: 'chat/promptStop', data: { chatId: 'chat-1' } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  bridge.api.request = answer(200);
+  await stop();
+  assert.equal(state.chats['chat-1'].progress, 'Running...', 'a stopped run ends with its own events');
+  bridge.api.request = answer(409);
+  await stop();
+  assert.equal(state.chats['chat-1'].progress, undefined);
+  bridge.api.request = answer(500);
+  await assert.rejects(bridge.api.stopPrompt('chat-1'));
+});
+
+test('a reconnect reloads the chat the user is viewing, which stays selected', async () => {
+  const { bridge, byId } = bridgeForChats(idle(), idle({ id: 'chat-2' }));
+  await bridge.dispatchInitialState();
+  await bridge.selectChat('chat-1');
+  // Back from the background: a call of the viewed chat now waits on the user.
+  byId.set('chat-1', awaitingApproval());
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }] }));
+  await bridge.syncAfterReconnect();
+  assert.equal(toolCalls().length, 1);
+  assert.equal(toolCalls()[0].status, 'run');
+  assert.equal(bridge.getSelectedChatId(), 'chat-1');
+  assert.equal(state.selectedChat, 'chat-1');
+});
+
+test('a retried restore loads the chat the user is viewing', async () => {
+  const { bridge, byId } = bridgeForChats(idle(), idle({ id: 'chat-2' }));
+  await bridge.dispatchInitialState();
+  await bridge.selectChat('chat-1');
+  byId.set('chat-1', awaitingApproval());
+  messageCache.clear();
+  await bridge.retryRestoreChats();
+  assert.equal(toolCalls().length, 1);
+  assert.equal(bridge.getSelectedChatId(), 'chat-1');
+});
+
+test('a reconnect keeps the chat the user is viewing selected when it fails to load, and retries it', async () => {
+  const { bridge } = bridgeForChats(idle(), idle({ id: 'chat-2' }));
+  await bridge.dispatchInitialState();
+  await bridge.selectChat('chat-1');
+  const fetched = [];
+  bridge.api.getChat = async (id) => { fetched.push(id); throw Object.assign(new Error('Bad gateway'), { status: 502 }); };
+  let retries = 0;
+  bridge.scheduleRestoreRetry = () => { retries++; };
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }] }));
+  await bridge.syncAfterReconnect();
+  assert.deepEqual([...new Set(fetched)], ['chat-1'], 'not another chat instead');
+  assert.equal(retries, 1);
+  assert.equal(bridge.getSelectedChatId(), 'chat-1');
+});
+
+test('the previous session\'s chat is forgotten only when it can\'t load, and tried once', async () => {
+  const gone = async (id) => { throw Object.assign(new Error(`Chat ${id} does not exist`), { status: 404 }); };
+  const withChats = (lastChatId, getChat) => {
+    const bridge = new WebBridge(host, 'synthetic-test-token', 'http', lastChatId);
+    const fetched = [];
+    bridge.api.getChat = async (id) => { fetched.push(id); return getChat(id); };
+    const connect = () => bridge.handleSessionConnected(
+      event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }, { id: 'chat-3' }] }));
+    connect();
+    const reconnect = () => { connect(); return bridge.syncAfterReconnect(); };
+    return { bridge, fetched, reconnect };
+  };
+  // The user views another chat: the previous session's is kept.
+  const viewing = withChats('chat-1', async (id) => idle({ id }));
+  await viewing.bridge.dispatchInitialState();
+  await viewing.bridge.selectChat('chat-2');
+  await viewing.reconnect();
+  assert.equal(viewing.bridge.preferredChatId, 'chat-1');
+  assert.equal(viewing.bridge.getSelectedChatId(), 'chat-2');
+  // It's gone: forgotten, the most recent chat loads instead.
+  const fellBack = withChats('chat-1', (id) => (id === 'chat-1' ? gone(id) : idle({ id })));
+  await fellBack.bridge.dispatchInitialState();
+  assert.equal(fellBack.bridge.preferredChatId, null);
+  assert.equal(fellBack.bridge.getSelectedChatId(), 'chat-3');
+  // Viewed and preferred both: tried once.
+  const both = withChats('chat-1', async (id) => idle({ id }));
+  await both.bridge.dispatchInitialState();
+  both.fetched.length = 0;
+  both.bridge.api.getChat = async (id) => { both.fetched.push(id); return id === 'chat-1' ? gone(id) : idle({ id }); };
+  await both.reconnect();
+  assert.deepEqual(both.fetched, ['chat-1', 'chat-3']);
+});
+
+test('a call prepared before the page restored and run during it keeps its card', async () => {
+  // The snapshot read before the call waited, then after: a card either way.
+  for (const pendingToolCalls of [[], [waiting()]]) {
+    state = chatSlice.getInitialState();
+    const bridge = bridgeFor(awaitingApproval());
+    const live = (content) => bridge.handleSSEEvent(event('chat:content-received', { chatId: 'chat-1', role: 'assistant', content }));
+    const { arguments: args, ...call } = waiting();
+    live({ type: 'toolCallPrepare', ...call, manualApproval: false, argumentsText: '{"command"' });
+    // RootWrapper resets chats before sending webview/ready.
+    state = chatSlice.reducer(state, chatSlice.actions.resetChats());
+    const response = deferred();
+    bridge.api.getChat = () => response.promise;
+    const loading = bridge.dispatchInitialState();
+    live({ type: 'toolCallRun', ...call, arguments: args });
+    response.resolve(awaitingApproval({ pendingToolCalls }));
+    await loading;
+    assert.equal(toolCalls().length, 1, `${pendingToolCalls.length} pending in the snapshot`);
+    assert.equal(toolCalls()[0].status, 'run');
+    assert.equal(toolCalls()[0].manualApproval, true);
+    assert.deepEqual(JSON.parse(toolCalls()[0].argumentsText), { command: 'echo hi' });
+  }
+});
+
+test('a call prepared before its chat opened and run during it keeps its card', async () => {
+  const { response, opening, live } = await openingChat2();
+  // Its prepare reached the webview, then the opening's snapshot wiped it.
+  const { arguments: args, ...call } = waiting();
+  live({ type: 'toolCallRun', ...call, arguments: args });
+  response.resolve(idle({ id: 'chat-2', status: 'running' }));
+  await opening;
+  assert.equal(toolCalls('chat-2').length, 1);
+  assert.equal(toolCalls('chat-2')[0].status, 'run');
+});
+
+/** Opens chat-2 with its snapshot held back, chat-1 already shown. */
+async function openingChat2() {
+  const bridge = bridgeFor(idle());
+  await bridge.dispatchInitialState();
+  // In the sidebar, as another client opened it.
+  bridge.handleSSEEvent(event('chat:opened', { chatId: 'chat-2', title: 'Synthetic chat (2)' }));
+  const response = deferred();
+  bridge.api.getChat = () => response.promise;
+  const opening = bridge.selectChat('chat-2');
+  const live = (content, chatId = 'chat-2') =>
+    bridge.handleSSEEvent(event('chat:content-received', { chatId, role: 'assistant', content }));
+  return { bridge, response, opening, live };
+}
+
+test('a call that waits on the user while its chat is opening keeps its card', async () => {
+  const { response, opening, live } = await openingChat2();
+  const { arguments: args, ...call } = waiting();
+  live({ type: 'toolCallPrepare', ...call, argumentsText: '' });
+  live({ type: 'toolCallRun', ...call, arguments: args });
+  // A chat already shown still gets its events live.
+  live({ type: 'text', text: 'Live elsewhere' }, 'chat-1');
+  assert.equal(state.chats['chat-1'].messages.at(-1).value, 'Live elsewhere');
+  // The snapshot was taken before the call.
+  response.resolve(idle({ id: 'chat-2', status: 'running' }));
+  await opening;
+  assert.equal(toolCalls('chat-2').length, 1);
+  assert.equal(toolCalls('chat-2')[0].status, 'run');
+});
+
+test('a call that runs while its chat is opening is not left waiting on approval', async () => {
+  const { bridge, response, opening, live } = await openingChat2();
+  const { arguments: args, ...call } = waiting();
+  live({ type: 'toolCallRunning', ...call, arguments: args });
+  live({ type: 'toolCalled', ...call, error: false, outputs: [], totalTimeMs: 5 });
+  bridge.handleSSEEvent(event('chat:status-changed', { chatId: 'chat-2', status: 'idle' }));
+  // The snapshot was taken while the call still waited.
+  response.resolve(awaitingApproval({ id: 'chat-2' }));
+  await opening;
+  assert.equal(toolCalls('chat-2').length, 1);
+  assert.equal(toolCalls('chat-2')[0].status, 'succeeded');
+  assert.equal(messages.filter((m) => m.type === 'chat/contentReceived' && m.data.chatId === 'chat-2').at(-1)
+    .data.content.state, 'finished');
+});
+
+const said = (chatId) => state.chats[chatId].messages
+  .filter((m) => m.type === 'text' && m.role === 'assistant').map((m) => m.value);
+const saying = (text, id = 'chat-2') => idle({ id, messages: [{ role: 'assistant', content: [{ type: 'text', text }] }] });
+
+test('a chat rolled back while opening shows what the server replayed, not the older snapshot', async () => {
+  const { bridge, response, opening, live } = await openingChat2();
+  bridge.handleSSEEvent(event('chat:cleared', { chatId: 'chat-2' }));
+  live({ type: 'text', text: 'Replayed' });
+  response.resolve(saying('Stale'));
+  await opening;
+  assert.deepEqual(said('chat-2'), ['Replayed']);
+});
+
+test('a chat deleted while opening is not selected', async () => {
+  const { bridge, response, opening } = await openingChat2();
+  bridge.handleSSEEvent(event('chat:deleted', { chatId: 'chat-2' }));
+  response.resolve(idle({ id: 'chat-2' }));
+  await opening;
+  assert.equal(state.chats['chat-2'], undefined);
+  assert.equal(state.selectedChat, 'chat-1');
+  assert.equal(bridge.getSelectedChatId(), null);
+  assert.equal(bridge.getChatEntries().some((e) => e.id === 'chat-2'), false);
+});
+
+test('subagent events of a chat being opened wait for its snapshot', async () => {
+  const { bridge, response, opening } = await openingChat2();
+  bridge.handleSSEEvent(event('chat:content-received', {
+    chatId: 'sub-1', parentChatId: 'chat-2', role: 'assistant', content: { type: 'text', text: 'Exploring' },
+  }));
+  const fromSubagent = () => messages.filter((m) => m.type === 'chat/contentReceived' && m.data.chatId === 'sub-1');
+  assert.equal(fromSubagent().length, 0);
+  response.resolve(idle({ id: 'chat-2' }));
+  await opening;
+  assert.equal(fromSubagent().length, 1);
+});
+
+test('a chat opened twice at once loads once', async () => {
+  const bridge = bridgeFor(idle());
+  await bridge.dispatchInitialState();
+  const responses = [deferred(), deferred()];
+  let fetches = 0;
+  bridge.api.getChat = () => responses[fetches++].promise;
+  const first = bridge.loadChatMessages('chat-2');
+  const second = bridge.loadChatMessages('chat-2');
+  responses[0].resolve(saying('New'));
+  // Were it fetched again, its older snapshot would land last.
+  responses[1].resolve(saying('Old'));
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(fetches, 1);
+  assert.deepEqual(said('chat-2'), ['New']);
+});
+
+test('a reconnect drops what was queued or loading on the previous connection', async () => {
+  const { bridge, response, opening, live } = await openingChat2();
+  live({ type: 'text', text: 'Hello' });
+  // The new connection's snapshot already has it.
+  bridge.api.getChat = async (id) => (id === 'chat-2' ? saying('Hello') : idle());
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }] }));
+  await bridge.syncAfterReconnect();
+  response.resolve(saying('Before the reconnect'));
+  await opening;
+  assert.deepEqual(said('chat-2'), ['Hello']);
+  assert.equal(bridge.getSelectedChatId(), 'chat-2');
+});
+
 test('context a module added for the model is not shown, as live', () => {
   const [user, , called] = contents(idle({ messages: [
     { role: 'user', contentId: 'u1', content: [
@@ -466,6 +812,30 @@ test('selecting a chat the webview already has from live events shows it', async
   await bridge.selectChat('chat-2');
   assert.equal(state.selectedChat, 'chat-2');
   assert.equal(state.chats['chat-2'].messages.find(m => m.type === 'text').value, 'Forked');
+});
+
+test('a chat preferred once the bridge exists is the one it opens on connect', async () => {
+  // A clicked notification while connecting: the bridge was built on the last chat shown.
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http', 'chat-2');
+  bridge.api.getChat = async (chatId) => idle({ id: chatId });
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }, { id: 'chat-3' }] }));
+  bridge.setPreferredChat('chat-1');
+  await bridge.dispatchInitialState();
+  assert.equal(bridge.getSelectedChatId(), 'chat-1');
+  assert.equal(state.selectedChat, 'chat-1');
+});
+
+test('any number of listeners hear the bridge reconnect, besides its banner, until they stop', () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const heard = [];
+  bridge.onReconnection((rs) => heard.push(`banner:${rs.status}`));
+  const stop = bridge.onReconnected(() => heard.push('push'));
+  bridge.onReconnected(() => heard.push('other'));
+  bridge.notifyReconnection({ status: 'reconnecting', attempt: 1 });
+  bridge.notifyReconnection({ status: 'reconnected', attempt: 1 });
+  stop();
+  bridge.notifyReconnection({ status: 'reconnected', attempt: 1 });
+  assert.deepEqual(heard, ['banner:reconnecting', 'banner:reconnected', 'push', 'other', 'banner:reconnected', 'other']);
 });
 
 test('a chat that loads after the user picked another one does not take the selection', async () => {

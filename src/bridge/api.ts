@@ -136,12 +136,18 @@ export class EcaRemoteApi {
     });
   }
 
-  /** Stop an in-progress prompt. Ignores 409 (already stopped). */
-  async stopPrompt(chatId: string): Promise<void> {
-    return this.request(`/chats/${chatId}/stop`, {
-      method: 'POST',
-      allowStatus: [409],
-    });
+  /**
+   * Stop an in-progress prompt. A 409 (not running) is no error: it answers
+   * `false`, so the caller can end a turn the page still shows as running.
+   */
+  async stopPrompt(chatId: string): Promise<boolean> {
+    try {
+      await this.request(`/chats/${chatId}/stop`, { method: 'POST' });
+      return true;
+    } catch (err) {
+      if ((err as any)?.status === 409) return false;
+      throw err;
+    }
   }
 
   /** Steer a running prompt by injecting a message at the next turn boundary. */
@@ -345,6 +351,30 @@ export class EcaRemoteApi {
   /** Kill a running background job. */
   async jobsKill(jobId: string): Promise<unknown> {
     return this.request(`/jobs/${encodeURIComponent(jobId)}/kill`, { method: 'POST' });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Web Push
+  // ---------------------------------------------------------------------------
+
+  /** Fetch the server's VAPID public key (used as applicationServerKey). */
+  async pushVapidPublicKey(): Promise<{ publicKey: string }> {
+    return this.request<{ publicKey: string }>('/push/vapid-public-key');
+  }
+
+  /** Server-configured default push kinds, used to seed per-device settings. */
+  async pushConfig(): Promise<{ kinds: string[] }> {
+    return this.request<{ kinds: string[] }>('/push/config');
+  }
+
+  /** Register a browser PushSubscription with the server. */
+  async pushSubscribe(subscription: unknown): Promise<void> {
+    return this.request('/push/subscribe', { method: 'POST', body: subscription });
+  }
+
+  /** Remove a subscription from the server by its endpoint. */
+  async pushUnsubscribe(endpoint: string): Promise<void> {
+    return this.request('/push/subscribe', { method: 'DELETE', body: { endpoint } });
   }
 
   // ---------------------------------------------------------------------------

@@ -90,6 +90,12 @@ export function RemoteSession({ host, password, protocol, lastChatId, onStatusCh
   const mountedRef = useRef(true);
   const lastChatIdRef = useRef(lastChatId);
   lastChatIdRef.current = lastChatId;
+
+  // A chat to open that arrives once the bridge exists (a clicked
+  // notification while connecting) is the one its restore opens.
+  useEffect(() => {
+    if (lastChatId) bridgeRef.current?.setPreferredChat(lastChatId);
+  }, [lastChatId]);
   const onStatusChangeRef = useRef(onStatusChange);
   const onBridgeChangeRef = useRef(onBridgeChange);
   onStatusChangeRef.current = onStatusChange;

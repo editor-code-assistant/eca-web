@@ -19,6 +19,30 @@ import type { Protocol } from '../bridge/utils';
 import { ipToSslipHostname, isRawPrivateIp } from '../bridge/utils';
 import { ChatSidebar, ChatSidebarToggle } from '../components/ChatSidebar';
 import {
+  SW_OPEN_CHAT,
+  SW_VIEWING,
+  applyChatLink,
+  chatLinkFromSearch,
+  clearChatLink,
+  connectionForLink,
+  currentPushState,
+  disablePush,
+  enablePush,
+  forgetConnectionPush,
+  isPushAvailable,
+  isPushSupported,
+  latestRequests,
+  loadPushKinds,
+  needsHomeScreen,
+  refreshPushRegistration,
+  resolvePushKinds,
+  serialPerKey,
+  updatePushKinds,
+  type PushKind,
+  type PushState,
+  type ViewingReply,
+} from '../push/push';
+import {
   consumeDeepLink,
   loadActiveId,
   loadConnections,
@@ -34,11 +58,24 @@ import './RemoteProduct.css';
 const DISCOVERY_PORT_START = 7777;
 const DISCOVERY_PORT_END = 7796;
 
+const apiFor = (entry: ConnectionEntry) => new EcaRemoteApi(entry.host, entry.password, entry.protocol);
+
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * The connections and the active one on load. A clicked notification that
+ * opened ECA applies here, before the first render: the session must
+ * connect on its chat, not on the one shown last.
+ */
+function initialConnections(): { entries: ConnectionEntry[]; activeId: string | null } {
+  const entries = loadConnections().map((c) => ({ ...c, status: 'idle' as const }));
+  return applyChatLink(entries, loadActiveId(), chatLinkFromSearch(window.location.search));
+}
+
 export function RemoteProduct() {
-  const [entries, setEntries] = useState<ConnectionEntry[]>(() =>
-    loadConnections().map((c) => ({ ...c, status: 'idle' as const })),
-  );
-  const [activeId, setActiveId] = useState<string | null>(loadActiveId);
+  const [initial] = useState(initialConnections);
+  const [entries, setEntries] = useState<ConnectionEntry[]>(initial.entries);
+  const [activeId, setActiveId] = useState<string | null>(initial.activeId);
   const [showForm, setShowForm] = useState(false);
   const [formConnecting, setFormConnecting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -48,6 +85,8 @@ export function RemoteProduct() {
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
   const [workspaceFolders, setWorkspaceFolders] = useState<(WorkspaceFolder | string)[]>([]);
   const [trust, setTrust] = useState(false);
+  const [pushState, setPushState] = useState<PushState>('pending');
+  const [pushKinds, setPushKinds] = useState<PushKind[] | null>(null);
   const [discovery, setDiscovery] = useState<DiscoveryProgress | null>(null);
   const discoveryAbortRef = useRef<AbortController | null>(null);
 
@@ -93,10 +132,16 @@ export function RemoteProduct() {
   // --- Deep-link on mount ---
 
   useEffect(() => {
+    // A clicked notification's link applied already (initialConnections).
+    clearChatLink();
     const deepLink = consumeDeepLink();
     if (deepLink) {
-      const id = crypto.randomUUID();
-      setEntries((prev) => [...prev, { id, ...deepLink, status: 'idle' }]);
+      // The same server again: its connection, so its push registration stays one.
+      const existing = entries.find((e) => e.host === deepLink.host);
+      const id = existing?.id ?? crypto.randomUUID();
+      setEntries((prev) => (existing
+        ? prev.map((e) => (e.id === id ? { ...e, password: deepLink.password, protocol: deepLink.protocol } : e))
+        : [...prev, { id, ...deepLink, status: 'idle' }]));
       setActiveId(id);
       setShowForm(false);
     }
@@ -233,6 +278,12 @@ export function RemoteProduct() {
   }, []);
 
   const removeConnection = useCallback((id: string) => {
+    // Its server stops pushing to this device, and its registration goes.
+    const removed = entries.find((e) => e.id === id);
+    if (removed) {
+      removedRef.current.add(id);
+      void forgetConnectionPush(apiFor(removed), id);
+    }
     setEntries((prev) => {
       const remaining = prev.filter((e) => e.id !== id);
       if (id === activeId) {
@@ -240,7 +291,7 @@ export function RemoteProduct() {
       }
       return remaining;
     });
-  }, [activeId]);
+  }, [activeId, entries]);
 
   const switchConnection = useCallback((id: string) => {
     setActiveId(id);
@@ -318,9 +369,160 @@ export function RemoteProduct() {
     activeBridge?.toggleTrust();
   }, [activeBridge]);
 
-  // --- Render ---
+  // --- Web push opt-in (one subscription per connection, see src/push/push.ts) ---
 
   const activeEntry = entries.find((e) => e.id === activeId);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  /** Each check of the state shown and each toggle takes a token: the latest wins. */
+  const pushChecks = useRef(latestRequests()).current;
+  /** Each change of the kinds takes one: only the latest may revert on failure. */
+  const kindsChanges = useRef(latestRequests()).current;
+  /** What reaches a server's subscription, one after the other per connection. */
+  const pushQueue = useRef(serialPerKey()).current;
+  /** Connections whose toggle is in flight: its end tells their state. */
+  const pushTogglingRef = useRef(new Set<string>());
+  /** Connections removed: an enable ending after it turns itself off again. */
+  const removedRef = useRef(new Set<string>());
+  /** Bumped when the active bridge reconnects: checks and registers again. */
+  const [reconnects, setReconnects] = useState(0);
+
+  useEffect(() => activeBridge?.onReconnected(() => setReconnects((n) => n + 1)), [activeBridge]);
+
+  // The kinds are the connection's.
+  useEffect(() => {
+    setPushKinds(activeId ? loadPushKinds(activeId) : null);
+  }, [activeId]);
+
+  // The active connection's push state, once connected (again): an ECA
+  // older than push offers none. Until known, it shows as pending, not as
+  // the previous connection's.
+  useEffect(() => {
+    const current = pushChecks();
+    if (!isPushSupported()) {
+      setPushState(needsHomeScreen() ? 'homescreen' : 'unsupported');
+      return;
+    }
+    setPushState('pending');
+    const entry = entriesRef.current.find((e) => e.id === activeId);
+    if (!entry || !activeBridge || pushTogglingRef.current.has(entry.id)) return;
+    const connId = entry.id;
+    const api = apiFor(entry);
+    (async () => {
+      const state = (await isPushAvailable(api)) ? await currentPushState(connId) : 'unavailable';
+      if (!current()) return;
+      setPushState(state);
+      if (state !== 'on') return;
+      // A new sw.js reaches the registration only this way.
+      void refreshPushRegistration(connId);
+      // Registered again, with its kinds: the server may have lost it.
+      try {
+        const kinds = await pushQueue(connId, async () => {
+          const { kinds, chosen } = await resolvePushKinds(api, connId);
+          await updatePushKinds(api, connId, kinds, { save: chosen });
+          return kinds;
+        });
+        // Unless the user chose meanwhile.
+        if (current()) setPushKinds((shown) => shown ?? kinds);
+      } catch (err) {
+        if (!current()) return;
+        setPushState('off');
+        activeBridge.reportActionError(`Couldn't register this device for notifications: ${errorText(err)}`);
+      }
+    })();
+  }, [activeId, activeBridge, reconnects]);
+
+  const handleTogglePush = useCallback(async () => {
+    const entry = activeEntry;
+    const bridge = activeBridge;
+    if (!entry || pushTogglingRef.current.has(entry.id) || (pushState !== 'on' && pushState !== 'off')) return;
+    const connId = entry.id;
+    const api = apiFor(entry);
+    // Decided from the state shown, without waiting: enablePush asks for
+    // the permission first, while the tap still counts as the user's.
+    const enabling = pushState === 'off';
+    pushChecks();
+    pushTogglingRef.current.add(connId);
+    setPushState('pending');
+    let next: PushState;
+    try {
+      next = enabling
+        ? await enablePush(api, connId, () => !removedRef.current.has(connId))
+        : await disablePush(api, connId);
+    } catch (err) {
+      next = 'off';
+      bridge?.reportActionError(`Couldn't turn notifications on: ${errorText(err)}`);
+    } finally {
+      pushTogglingRef.current.delete(connId);
+    }
+    // Another connection is shown now: its own check tells its state.
+    if (activeIdRef.current !== connId) return;
+    setPushState(next);
+    if (next === 'on') setPushKinds(loadPushKinds(connId));
+  }, [activeEntry, activeBridge, pushState]);
+
+  const handlePushKindsChange = useCallback(async (kinds: PushKind[]) => {
+    const entry = activeEntry;
+    if (!entry) return;
+    const connId = entry.id;
+    const latest = kindsChanges();
+    const previous = pushKinds;
+    setPushKinds(kinds);
+    try {
+      await pushQueue(connId, () => updatePushKinds(apiFor(entry), connId, kinds));
+    } catch (err) {
+      if (!latest() || activeIdRef.current !== connId) return;
+      setPushKinds(loadPushKinds(connId) ?? previous);
+      activeBridge?.reportActionError(`Couldn't change what notifies this device: ${errorText(err)}`);
+    }
+  }, [activeEntry, activeBridge, pushKinds]);
+
+  // The service worker asks which chat is shown (no notification about the
+  // one the user is looking at) and opens the chat of a clicked notification.
+  const swContext = useRef({ activeEntry, activeBridge, selectedChatId });
+  swContext.current = { activeEntry, activeBridge, selectedChatId };
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.serviceWorker) return;
+    const onMessage = (event: MessageEvent) => {
+      const { activeEntry, activeBridge, selectedChatId } = swContext.current;
+      const message = event.data as {
+        type?: string; chatId?: string; connection?: string | null; host?: string | null;
+      } | null;
+      if (message?.type === SW_VIEWING) {
+        const reply: ViewingReply = {
+          chatId: selectedChatId,
+          visible: document.visibilityState === 'visible' && document.hasFocus(),
+        };
+        event.ports[0]?.postMessage(reply);
+      } else if (message?.type === SW_OPEN_CHAT && message.chatId) {
+        const chatId = message.chatId;
+        const entry = connectionForLink(entriesRef.current, {
+          chatId, connection: message.connection ?? null, host: message.host ?? null,
+        });
+        // A connection no longer here: the service worker brought ECA to the front, that's all.
+        if (!entry) return;
+        if (entry.id === activeEntry?.id && activeBridge) {
+          void activeBridge.selectChat(chatId);
+        } else {
+          // Not connected yet: the session opens it once it is (see RemoteSession).
+          setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, lastChatId: chatId } : e)));
+          setActiveId(entry.id);
+        }
+        setShowForm(false);
+        setSidebarOpen(false);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onMessage);
+    // Messages wait until the page says it listens, else until it loaded.
+    navigator.serviceWorker.startMessages?.();
+    return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+  }, []);
+
+  // --- Render ---
+
   const shouldShowForm = showForm || entries.length === 0 || !activeEntry;
   const showSidebar = !shouldShowForm && activeBridge;
 
@@ -348,6 +550,10 @@ export function RemoteProduct() {
             onMobileClose={() => setSidebarOpen(false)}
             trust={trust}
             onToggleTrust={handleToggleTrust}
+            pushState={pushState}
+            onTogglePush={handleTogglePush}
+            pushKinds={pushKinds}
+            onPushKindsChange={handlePushKindsChange}
           />
         )}
 

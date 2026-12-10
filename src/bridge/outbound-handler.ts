@@ -95,7 +95,13 @@ export async function handleOutbound(
         break;
 
       case 'chat/promptStop':
-        await api.stopPrompt(data.chatId);
+        // Not running on the server: the page missed the turn's end (a
+        // disconnect), so end it here, or it stays running and queues prompts.
+        if (!(await api.stopPrompt(data.chatId))) {
+          dispatch('chat/contentReceived', {
+            chatId: data.chatId, role: 'system', content: { type: 'progress', state: 'finished' },
+          });
+        }
         break;
 
       case 'chat/promptSteer':

@@ -83,6 +83,12 @@ export interface PendingToolCall {
   name: string;
   requestId?: string;
   arguments?: Record<string, unknown>;
+  /** Needed the user's approval; still waiting on it unless it is an executing ask_user (requestId). */
+  manualApproval?: boolean;
+  server?: string;
+  origin?: string;
+  summary?: string;
+  details?: unknown;
 }
 
 /** GET /api/v1/chats/:id — full chat detail */

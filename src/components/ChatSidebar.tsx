@@ -12,6 +12,7 @@
 import { useCallback } from 'react';
 import type { WebBridge } from '../bridge/transport';
 import type { ChatEntry, WorkspaceFolder } from '../bridge/types';
+import { PUSH_KINDS, PUSH_KIND_LABELS, type PushKind, type PushState } from '../push/push';
 import './ChatSidebar.css';
 
 // ---------------------------------------------------------------------------
@@ -32,6 +33,14 @@ interface ChatSidebarProps {
   trust?: boolean;
   /** Called when the user toggles trust mode. */
   onToggleTrust?: () => void;
+  /** The active connection's web-push state (undefined or `unsupported` hides the toggle). */
+  pushState?: PushState;
+  /** Called when the user toggles push notifications. */
+  onTogglePush?: () => void;
+  /** What this device is notified about (null: not chosen yet, all of them). */
+  pushKinds?: PushKind[] | null;
+  /** Called when the user changes what this device is notified about. */
+  onPushKindsChange?: (kinds: PushKind[]) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -55,7 +64,7 @@ export function ChatSidebarToggle({ onClick }: { onClick: () => void }) {
 // Main sidebar component
 // ---------------------------------------------------------------------------
 
-export function ChatSidebar({ bridge, chats = [], selectedId, workspaceFolders = [], mobileOpen, onMobileClose, trust = false, onToggleTrust }: ChatSidebarProps) {
+export function ChatSidebar({ bridge, chats = [], selectedId, workspaceFolders = [], mobileOpen, onMobileClose, trust = false, onToggleTrust, pushState, onTogglePush, pushKinds, onPushKindsChange }: ChatSidebarProps) {
   const handleSelect = useCallback(
     (chatId: string) => {
       bridge?.selectChat(chatId);
@@ -183,6 +192,62 @@ export function ChatSidebar({ bridge, chats = [], selectedId, workspaceFolders =
             </span>
             <span className={`chat-sidebar-trust-dot ${trust ? 'on' : 'off'}`} />
           </button>
+        )}
+
+        {onTogglePush && pushState && pushState !== 'unsupported' && (() => {
+          const on = pushState === 'on';
+          // Shown, not hidden or disabled: a touch screen has no tooltip to tell why.
+          const hint = pushState === 'denied' ? 'Blocked: allow notifications in the browser\'s site settings.'
+            : pushState === 'unavailable' ? 'This ECA predates notifications.'
+            : pushState === 'homescreen' ? 'Add ECA to your Home Screen to get notifications.'
+            : null;
+          const usable = on || pushState === 'off';
+          return (
+            <>
+              <button
+                className={`chat-sidebar-notify ${on ? 'notify-on' : 'notify-off'}`}
+                onClick={usable ? onTogglePush : undefined}
+                aria-pressed={on}
+                aria-disabled={!usable}
+                aria-describedby={hint ? 'chat-sidebar-notify-hint' : undefined}
+                title={on ? 'Notifications ON — this device is told when a chat of this server needs you'
+                  : pushState === 'pending' ? 'Working…'
+                  : hint ?? 'Notifications OFF — be told on this device when a chat of this server needs you'}
+              >
+                <i className={`codicon ${on ? 'codicon-bell' : 'codicon-bell-slash'}`} />
+                <span className="chat-sidebar-notify-label">
+                  {on ? 'Notifications ON'
+                    : pushState === 'denied' ? 'Notifications blocked'
+                    : pushState === 'pending' ? 'Notifications…'
+                    : usable ? 'Notifications OFF'
+                    : 'Notifications unavailable'}
+                </span>
+                <span className={`chat-sidebar-notify-dot ${on ? 'on' : 'off'}`} />
+              </button>
+              {hint && <div id="chat-sidebar-notify-hint" className="chat-sidebar-notify-hint">{hint}</div>}
+            </>
+          );
+        })()}
+
+        {pushState === 'on' && onPushKindsChange && (
+          <div className="chat-sidebar-kinds" role="group" aria-label="Notify me when">
+            {PUSH_KINDS.map((kind) => {
+              const kinds = pushKinds ?? [...PUSH_KINDS];
+              const checked = kinds.includes(kind);
+              return (
+                <label key={kind} className="chat-sidebar-kind">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => onPushKindsChange(checked
+                      ? kinds.filter((k) => k !== kind)
+                      : PUSH_KINDS.filter((k) => k === kind || kinds.includes(k)))}
+                  />
+                  <span>{PUSH_KIND_LABELS[kind]}</span>
+                </label>
+              );
+            })}
+          </div>
         )}
       </div>
     </>
