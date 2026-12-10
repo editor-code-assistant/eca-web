@@ -130,6 +130,8 @@ ChatContentReceivedParams { type: 'toolCallPrepare', id, name, argumentsText }
 
 **Important:** Live SSE chat events are queued, then replayed after the snapshot, to prevent duplicates and stale state: all of them while restoring (`this.restoring`: initial restore, reconnect, retry), and those of a chat being opened, and of its subagents, while it loads (`loadingChatIds`, `LOADING_QUEUED_EVENTS`); other chats' events flow live. A new connection drops what was queued or loading before it. Trade-off: events queued before the server read the snapshot are applied on top of it, so a text delta it already has can show twice (tool-call events converge by id); an exact fix needs a server cursor.
 
+A chat opens with its newest page only (`GET /chats/:id?limit=50`); the bridge sends `chat/historyMeta` and answers the webview's `chat/history` (older pages) and `chat/open` with a `limit` (open again after a stale cursor). A page edge can split a tool call from its result: the result's call is restored with it, and the older page skips it (`shownCalls`).
+
 ### 3. Connection Lifecycle
 
 ```

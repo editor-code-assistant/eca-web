@@ -55,6 +55,7 @@ beforeEach(() => {
     'chat/deleted': 'resetChat',
     'chat/opened': 'chatOpened',
     'chat/selectChat': 'selectChat',
+    'chat/historyMeta': 'setHistoryMeta',
   };
   globalThis.window = {
     // Apply the real reducers synchronously; this is not a browser event loop.
@@ -932,4 +933,253 @@ test('audio/transcribe answers the webview with the text, or the error to show',
   assert.equal(replies[2].error.code, 'method_not_found');
   assert.equal(replies[3].error.code, 'network_error');
   assert.equal(replies.length, 4);
+});
+
+// ── Long chats: opened at their newest page, older pages on demand ──
+
+const userText = (text, contentId) => ({ role: 'user', contentId, content: [{ type: 'text', text }] });
+const meta = (overrides = {}) => ({
+  total: 120, returned: 50, beforeCursor: 'cursor-70', afterCursor: null, compactionCursor: null, ...overrides,
+});
+
+test('a chat opens with its newest page and tells the webview where it sits in the history', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const asked = [];
+  bridge.api.getChat = async (chatId, page) => {
+    asked.push(page);
+    return idle({ messages: [userText('latest', 'c-1')], messagesMeta: meta() });
+  };
+  assert.equal(await bridge.loadChatMessages('chat-1'), true);
+  assert.deepEqual(asked, [{ limit: 50 }]);
+  assert.deepEqual(state.chats['chat-1'].history, { beforeCursor: 'cursor-70', total: 120, loaded: 50 });
+  assert.equal(state.chats['chat-1'].messages.length, 1);
+});
+
+test('a server without paging still opens the whole chat, with no history to page', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.getChat = async () => idle({ messages: [userText('one', 'c-1'), userText('two', 'c-2')] });
+  await bridge.loadChatMessages('chat-1');
+  assert.equal(state.chats['chat-1'].history, undefined);
+  assert.equal(ofType('chat/historyMeta').length, 0);
+  assert.equal(state.chats['chat-1'].messages.length, 2);
+});
+
+test('chat/history answers the page before the cursor as content events with its meta', async () => {
+  const bridge = bridgeFor(idle());
+  let asked;
+  bridge.api.getChat = async (chatId, page) => {
+    asked = [chatId, page];
+    return idle({ messages: [userText('older', 'c-0')], messagesMeta: meta({ returned: 1, beforeCursor: null }) });
+  };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70', limit: 200 } });
+  await flush();
+  assert.deepEqual(asked, ['chat-1', { limit: 200, before: 'cursor-70' }]);
+  const [reply] = ofType('chat/history');
+  assert.equal(reply.requestId, 'r1');
+  assert.equal(reply.meta.beforeCursor, null);
+  assert.deepEqual(reply.contents, [
+    { chatId: 'chat-1', role: 'user', content: { type: 'text', text: 'older', contentId: 'c-0' } },
+  ]);
+});
+
+test('a stale page cursor answers cursor_expired, so the webview opens the chat again', async () => {
+  const bridge = bridgeFor(idle());
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Cursor no longer points'), { status: 409, code: 'cursor_expired' }); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'gone' } });
+  await flush();
+  assert.equal(ofType('chat/history')[0].error.code, 'cursor_expired');
+});
+
+test('chat/open with a limit opens a loaded chat again at its newest page; without one it stays unsupported', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  let fetches = 0;
+  bridge.api.getChat = async () => { fetches++; return idle({ messages: [userText('latest', 'c-1')], messagesMeta: meta() }); };
+  await bridge.loadChatMessages('chat-1');
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  await flush();
+  await flush();
+  assert.equal(fetches, 2, 'fetched again although already loaded');
+  assert.deepEqual(ofType('chat/open')[0], { requestId: 'r1', found: true, chatId: 'chat-1' });
+  assert.equal(state.chats['chat-1'].messages.length, 1, 'cleared before the page replays');
+
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r2', chatId: 'chat-1' } });
+  await flush();
+  assert.equal(ofType('chat/open')[1].error.code, 'not_supported');
+});
+
+test('streamed tokens reach the webview as one batch per frame, in order with other events', async () => {
+  const frames = [];
+  globalThis.requestAnimationFrame = (cb) => { frames.push(cb); return frames.length; };
+  try {
+    const bridge = bridgeFor(idle());
+    await bridge.dispatchInitialState();
+    messages.length = 0;
+    const token = (text) => event('chat:content-received', { chatId: 'chat-1', role: 'assistant', content: { type: 'text', text } });
+    bridge.handleSSEEvent(token('Hel'));
+    bridge.handleSSEEvent(token('lo'));
+    assert.equal(ofType('chat/batchContentReceived').length, 0, 'held until the frame');
+    frames.shift()();
+    assert.deepEqual(ofType('chat/batchContentReceived').map((b) => b.length), [2]);
+
+    // Anything else sends what is held first.
+    bridge.handleSSEEvent(token(' world'));
+    bridge.handleSSEEvent(event('chat:content-received', {
+      chatId: 'chat-1', role: 'assistant', content: { type: 'toolCalled', id: 't1', name: 'eca_edit_file', outputs: [], error: false },
+    }));
+    const types = messages.map((m) => m.type);
+    assert.deepEqual(types.slice(-2), ['chat/contentReceived', 'chat/contentReceived']);
+    assert.equal(messages.at(-2).data.content.text, ' world');
+    frames.forEach((cb) => cb());
+    assert.equal(state.chats['chat-1'].messages.find((m) => m.type === 'text' && m.role === 'assistant').value, 'Hello world');
+  } finally {
+    delete globalThis.requestAnimationFrame;
+  }
+});
+
+const toolCall = (id) => ({ role: 'tool_call', content: { id, name: 'eca_read_file', arguments: { path: '/a' } } });
+const toolOutput = (id) => ({
+  role: 'tool_call_output',
+  content: { id, name: 'eca_read_file', arguments: { path: '/a' }, output: { contents: [{ type: 'text', text: 'ok' }] } },
+});
+
+test('a tool call a page edge splits from its result shows once, finished', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.getChat = async (chatId, page) => (page.before
+    ? idle({ messages: [userText('read it', 'c-1'), toolCall('t1')], messagesMeta: meta({ beforeCursor: null }) })
+    : idle({ messages: [toolOutput('t1'), userText('thanks', 'c-2')], messagesMeta: meta() }));
+  await bridge.loadChatMessages('chat-1');
+  const shown = () => state.chats['chat-1'].messages.filter((m) => m.type === 'toolCall');
+  assert.deepEqual(shown().map((t) => [t.id, t.status]), [['t1', 'succeeded']], 'the newest page restores the call with its result');
+
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70' } });
+  await flush();
+  const [reply] = ofType('chat/history');
+  assert.equal(reply.contents.filter((e) => e.content.type === 'toolCallPrepare').length, 0, 'the older page skips it');
+  state = chatSlice.reducer(state, chatSlice.actions.prependHistory({ chatId: 'chat-1', contents: reply.contents, meta: reply.meta }));
+  assert.deepEqual(shown().map((t) => [t.id, t.status]), [['t1', 'succeeded']]);
+  assert.equal(state.chats['chat-1'].messages[0].value, 'read it');
+});
+
+test('re-opening a chat while it loads waits for that load, then loads it anew', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const first = deferred();
+  let fetches = 0;
+  bridge.api.getChat = () => (++fetches === 1 ? first.promise : Promise.resolve(idle({ messagesMeta: meta() })));
+  const loading = bridge.loadChatMessages('chat-1');
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  await flush();
+  assert.equal(ofType('chat/open').length, 0, 'no answer before the content');
+  first.resolve(idle({ messagesMeta: meta() }));
+  await loading;
+  await flush();
+  assert.equal(fetches, 2);
+  assert.deepEqual(ofType('chat/open'), [{ requestId: 'r1', found: true, chatId: 'chat-1' }]);
+});
+
+test('re-opening a chat deleted on the server meanwhile takes it off the chat list', async () => {
+  const bridge = bridgeFor(idle());
+  await bridge.dispatchInitialState();
+  assert.equal(bridge.getChatEntries().some((e) => e.id === 'chat-1'), true);
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Chat chat-1 does not exist'), { status: 404 }); };
+  bridge.routeOutbound({ type: 'chat/open', data: { requestId: 'r1', chatId: 'chat-1', limit: 50 } });
+  await flush();
+  assert.deepEqual(ofType('chat/open'), [{ requestId: 'r1', found: false }]);
+  assert.equal(bridge.getChatEntries().some((e) => e.id === 'chat-1'), false);
+});
+
+test('a page that fails answers the server\'s error code, or why it could not ask', async () => {
+  const bridge = bridgeFor(idle());
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Chat chat-1 not found'), { status: 404, code: 'chat_not_found' }); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r1', chatId: 'chat-1', before: 'cursor-70' } });
+  await flush();
+  bridge.api.getChat = async () => { throw Object.assign(new Error('Conflict'), { status: 409 }); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r2', chatId: 'chat-1', before: 'cursor-70' } });
+  await flush();
+  bridge.api.getChat = async () => { throw new Error('Failed to fetch'); };
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r3', chatId: 'chat-1', before: 'cursor-70' } });
+  bridge.routeOutbound({ type: 'chat/history', data: { requestId: 'r4', chatId: 'chat-1' } });
+  await flush();
+  const codes = ofType('chat/history').map((r) => [r.requestId, r.error.code]).sort();
+  assert.deepEqual(codes, [
+    ['r1', 'chat_not_found'], ['r2', 'cursor_expired'], ['r3', 'fetch_error'], ['r4', 'invalid_params'],
+  ], 'without a code from the server, the status tells');
+});
+
+test('streamed tokens leave the chat list alone; a new chat or title changes it', () => {
+  const bridge = bridgeFor(idle());
+  let changes = 0;
+  bridge.onChatListChanged(() => { changes++; });
+  const content = (chatId, content) => event('chat:content-received', { chatId, role: 'assistant', content });
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'a' }));
+  assert.equal(bridge.getChatEntries().length, 1, 'the first content lists the chat');
+  changes = 0;
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'b' }));
+  bridge.handleSSEEvent(content('chat-1', { type: 'text', text: 'c' }));
+  assert.equal(changes, 0);
+  bridge.handleSSEEvent(content('chat-1', { type: 'metadata', title: 'Named' }));
+  bridge.handleSSEEvent(content('chat-2', { type: 'text', text: 'c' }));
+  assert.equal(changes, 2);
+  assert.equal(bridge.getChatEntries().find((e) => e.id === 'chat-1').title, 'Named');
+});
+
+test('tool calls a page edge splits keep their order, and a provider\'s web search its call', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const search = (id) => ({ role: 'server_tool_result', content: { toolUseId: id } });
+  bridge.api.getChat = async () => idle({
+    // Parallel calls: a's call is in the page before, b's in this one.
+    messages: [toolCall('b'), toolOutput('a'), toolOutput('b'), search('s'), userText('next', 'c-2')],
+    messagesMeta: meta(),
+  });
+  await bridge.loadChatMessages('chat-1');
+  const tools = state.chats['chat-1'].messages.filter((m) => m.type === 'toolCall');
+  // a's and the search's calls came before the page, so before b's.
+  assert.deepEqual(tools.map((t) => [t.id, t.status]), [['a', 'succeeded'], ['s', 'succeeded'], ['b', 'succeeded']]);
+});
+
+test('a chat opened at its newest messages shows its task list as it is now', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  bridge.api.getChat = async () => idle({
+    messages: [userText('go on', 'c-9')],
+    messagesMeta: meta(),
+    task: {
+      nextId: 3,
+      activeSummary: 'Second step',
+      tasks: [
+        { id: 1, subject: 'First', description: 'one', status: 'done', priority: 'high' },
+        { id: 2, subject: 'Second', description: 'two', status: 'in-progress', priority: 'medium', blockedBy: [1] },
+        { id: 3, subject: 'Third', description: 'three', status: 'pending', priority: 'low', blockedBy: [2] },
+      ],
+    },
+  });
+  await bridge.loadChatMessages('chat-1');
+  const task = state.chats['chat-1'].taskState;
+  assert.deepEqual(task.summary, { done: 1, inProgress: 1, pending: 1, total: 3 });
+  assert.deepEqual(task.inProgressTaskIds, [2]);
+  assert.equal(task.activeSummary, 'Second step');
+  assert.deepEqual(task.tasks.map((t) => [t.id, t.isBlocked]), [[1, false], [2, false], [3, true]]);
+  assert.equal(state.chats['chat-1'].messages.some((m) => m.type === 'toolCall'), false, 'not a message');
+});
+
+test('asking for a chat already loading waits for that load instead of fetching it again', async () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const response = deferred();
+  let fetches = 0;
+  bridge.api.getChat = () => { fetches++; return response.promise; };
+  const first = bridge.loadChatMessages('chat-1');
+  const second = bridge.loadChatMessages('chat-1');
+  response.resolve(idle({ messagesMeta: meta() }));
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(fetches, 1);
+});
+
+test('a load from before a reconnect shows nothing over the fresh one', async () => {
+  const bridge = bridgeFor(idle());
+  const stale = deferred();
+  bridge.api.getChat = () => stale.promise;
+  const old = bridge.loadChatMessages('chat-1');
+  bridge.api.getChat = async () => idle({ messages: [userText('fresh', 'c-2')], messagesMeta: meta() });
+  await bridge.retryRestoreChats();
+  stale.resolve(idle({ messages: [userText('stale', 'c-1')], messagesMeta: meta() }));
+  assert.equal(await old, 'error');
+  assert.deepEqual(state.chats['chat-1'].messages.map((m) => m.value), ['fresh']);
 });
