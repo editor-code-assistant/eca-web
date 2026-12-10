@@ -340,6 +340,30 @@ export class EcaRemoteApi {
   }
 
   // ---------------------------------------------------------------------------
+  // Web Push
+  // ---------------------------------------------------------------------------
+
+  /** Fetch the server's VAPID public key (used as applicationServerKey). */
+  async pushVapidPublicKey(): Promise<{ publicKey: string }> {
+    return this.request<{ publicKey: string }>('/push/vapid-public-key');
+  }
+
+  /** Server-configured default push kinds, used to seed per-device settings. */
+  async pushConfig(): Promise<{ kinds: string[] }> {
+    return this.request<{ kinds: string[] }>('/push/config');
+  }
+
+  /** Register a browser PushSubscription with the server. */
+  async pushSubscribe(subscription: unknown): Promise<void> {
+    return this.request('/push/subscribe', { method: 'POST', body: subscription });
+  }
+
+  /** Remove a subscription from the server by its endpoint. */
+  async pushUnsubscribe(endpoint: string): Promise<void> {
+    return this.request('/push/subscribe', { method: 'DELETE', body: { endpoint } });
+  }
+
+  // ---------------------------------------------------------------------------
   // SSE
   // ---------------------------------------------------------------------------
 

@@ -467,6 +467,30 @@ test('selecting a chat the webview already has from live events shows it', async
   assert.equal(state.chats['chat-2'].messages.find(m => m.type === 'text').value, 'Forked');
 });
 
+test('a chat preferred once the bridge exists is the one it opens on connect', async () => {
+  // A clicked notification while connecting: the bridge was built on the last chat shown.
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http', 'chat-2');
+  bridge.api.getChat = async (chatId) => idle({ id: chatId });
+  bridge.handleSessionConnected(event('session:connected', { chats: [{ id: 'chat-1' }, { id: 'chat-2' }, { id: 'chat-3' }] }));
+  bridge.setPreferredChat('chat-1');
+  await bridge.dispatchInitialState();
+  assert.equal(bridge.getSelectedChatId(), 'chat-1');
+  assert.equal(state.selectedChat, 'chat-1');
+});
+
+test('any number of listeners hear the bridge reconnect, besides its banner, until they stop', () => {
+  const bridge = new WebBridge(host, 'synthetic-test-token', 'http');
+  const heard = [];
+  bridge.onReconnection((rs) => heard.push(`banner:${rs.status}`));
+  const stop = bridge.onReconnected(() => heard.push('push'));
+  bridge.onReconnected(() => heard.push('other'));
+  bridge.notifyReconnection({ status: 'reconnecting', attempt: 1 });
+  bridge.notifyReconnection({ status: 'reconnected', attempt: 1 });
+  stop();
+  bridge.notifyReconnection({ status: 'reconnected', attempt: 1 });
+  assert.deepEqual(heard, ['banner:reconnecting', 'banner:reconnected', 'push', 'other', 'banner:reconnected', 'other']);
+});
+
 test('a chat that loads after the user picked another one does not take the selection', async () => {
   const bridge = bridgeFor(idle());
   await bridge.dispatchInitialState();
